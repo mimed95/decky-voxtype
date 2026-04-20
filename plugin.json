@@ -1,0 +1,11 @@
+{
+  "name": "Voxtype",
+  "author": "mimed95",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["voice", "dictation", "speech-to-text", "whisper", "accessibility", "microphone"],
+    "description": "Push-to-talk voice-to-text in Game Mode. Local transcription via whisper.cpp — fully offline.",
+    "image": "https://github.com/mimed95/decky-voxtype/raw/main/assets/logo.png"
+  }
+}

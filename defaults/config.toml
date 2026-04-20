@@ -1,0 +1,25 @@
+# Decky Voxtype — default config for Steam Deck Game Mode
+# This file is copied to ~/.config/voxtype/config.toml on first run.
+# Edit it directly or use the plugin settings panel.
+
+[whisper]
+model = "base.en"
+language = "en"
+short_audio_optimization = true    # Faster for push-to-talk (< 22.5s)
+# GPU (Vulkan) acceleration is enabled by default for the Steam Deck's RDNA 2 iGPU.
+# Managed via: voxtype setup gpu --enable/--disable
+
+[hotkey]
+key = "SCROLLLOCK"
+
+[output]
+mode = "clipboard"                 # Default: transcription copied to clipboard
+# To enable auto-paste, change to "paste" (requires input group + ydotoold):
+#   sudo usermod -aG input deck    (then reboot)
+#   sudo systemctl enable --now ydotool
+# mode = "paste"
+# restore_clipboard = true
+# restore_clipboard_delay_ms = 200
+
+[status]
+state_file = "auto"                # Required for status monitoring
