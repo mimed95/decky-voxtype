@@ -1,0 +1,29 @@
+# Reference only — the plugin generates a fresh config at runtime from
+# user settings (main.py::_write_voxtype_config) so this file is NOT
+# actually read at startup. Kept in the repo to document the shape of
+# the voxtype config the plugin produces.
+
+[hotkey]
+# Required by voxtype's config schema but unused — the plugin spawns the
+# daemon with --no-hotkey and drives PTT from the Steam Input layer.
+key = "SCROLLLOCK"
+
+[audio]
+device = "default"
+sample_rate = 16000
+max_duration_secs = 60
+
+[whisper]
+model = "base.en"
+language = "en"
+
+[output]
+# Transcription is written to this file; the plugin reads it and pushes
+# the text to the system clipboard via the Steam UI's Web Clipboard API.
+# file_path is substituted with the runtime UID at generation time.
+mode = "file"
+file_path = "/run/user/<uid>/voxtype/last_transcription.txt"
+file_mode = "overwrite"
+
+[integration]
+state_file = "auto"                # Required for status monitoring
