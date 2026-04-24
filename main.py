@@ -58,6 +58,27 @@ def _voxtype_env() -> dict:
     return env
 
 
+def _host_env() -> dict:
+    """Env for subprocesses that must resolve against SteamOS system libs.
+
+    Decky's plugin_loader is a PyInstaller bundle; it prepends its own
+    /tmp/_MEIxxxxx to LD_LIBRARY_PATH so the bundled Python interpreter
+    finds its .so files. That env var leaks to every child process. When
+    `voxtype setup --download` shells out to curl, curl picks up the
+    bundled older libssl.so.3 and fails to find OPENSSL_3.2+ symbols that
+    /usr/lib/libcurl.so.4 was linked against. Restore LD_LIBRARY_PATH_ORIG
+    (PyInstaller's saved pre-injection value) so system binaries resolve
+    against /usr/lib.
+    """
+    env = _voxtype_env()
+    orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if orig is not None:
+        env["LD_LIBRARY_PATH"] = orig
+    else:
+        env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def _read_settings() -> dict:
     """Return saved settings merged over defaults, filtered to known keys.
 
@@ -368,7 +389,7 @@ class Plugin:
                 bin_path, "setup", "--download", "--model", model_name,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=_voxtype_env(),
+                env=_host_env(),
             )
             _, stderr = await proc.communicate()
             if proc.returncode == 0:
