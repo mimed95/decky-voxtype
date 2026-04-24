@@ -31,18 +31,20 @@ jobs:
       - name: Package plugin zip
         run: scripts/pack.sh dist-pkg
 
-      - name: Extract version
-        id: version
-        run: echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
+      - name: Extract plugin metadata
+        id: meta
+        run: |
+          echo "name=$(jq -r .name plugin.json)" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: decky-voxtype-v${{ steps.version.outputs.version }}
-          path: dist-pkg/decky-voxtype-v${{ steps.version.outputs.version }}.zip
+          name: ${{ steps.meta.outputs.name }}-v${{ steps.meta.outputs.version }}
+          path: dist-pkg/${{ steps.meta.outputs.name }}-v${{ steps.meta.outputs.version }}.zip
           if-no-files-found: error
 
       - name: Attach zip to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-pkg/decky-voxtype-v${{ steps.version.outputs.version }}.zip
+          files: dist-pkg/${{ steps.meta.outputs.name }}-v${{ steps.meta.outputs.version }}.zip

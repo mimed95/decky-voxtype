@@ -15,6 +15,7 @@ import {
 } from "@decky/api";
 import { useState, useEffect, Fragment } from "react";
 import { FaMicrophone } from "react-icons/fa";
+import manifest from "@decky/manifest";
 
 // --- Types ---
 
@@ -473,7 +474,7 @@ export default definePlugin(() => {
   );
 
   return {
-    name: "Voxtype",
+    name: manifest.name,
     titleView: <div className={staticClasses.Title}>Voxtype</div>,
     content: <Content />,
     icon: <FaMicrophone />,

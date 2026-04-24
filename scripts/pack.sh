@@ -27,7 +27,7 @@ if [[ ! -f dist/index.js ]]; then
 fi
 
 VERSION=$(jq -r '.version' package.json)
-PLUGIN_DIR_NAME="decky-voxtype"
+PLUGIN_DIR_NAME=$(jq -r '.name' plugin.json)
 
 mkdir -p bin
 
@@ -67,7 +67,7 @@ trap "rm -rf '$STAGE'" EXIT
 PLUGIN_DIR="$STAGE/$PLUGIN_DIR_NAME"
 mkdir -p "$PLUGIN_DIR/dist" "$PLUGIN_DIR/bin" "$PLUGIN_DIR/defaults" "$PLUGIN_DIR/assets" "$PLUGIN_DIR/py_modules"
 
-cp dist/index.js "$PLUGIN_DIR/dist/"
+cp dist/*.js "$PLUGIN_DIR/dist/"
 cp bin/voxtype bin/voxtype-vulkan "$PLUGIN_DIR/bin/"
 cp defaults/config.toml "$PLUGIN_DIR/defaults/"
 cp -r assets/. "$PLUGIN_DIR/assets/"
@@ -78,7 +78,7 @@ cp main.py package.json plugin.json decky.pyi README.md LICENSE "$PLUGIN_DIR/"
 # $STAGE doesn't break zip's output path resolution.
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-OUT_ZIP="$OUT_DIR/decky-voxtype-v${VERSION}.zip"
+OUT_ZIP="$OUT_DIR/${PLUGIN_DIR_NAME}-v${VERSION}.zip"
 rm -f "$OUT_ZIP"
 (cd "$STAGE" && zip -r "$OUT_ZIP" "$PLUGIN_DIR_NAME" >/dev/null)
 
