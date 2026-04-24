@@ -1,6 +1,6 @@
 {
   "name": "decky-voxtype",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Push-to-talk voice-to-text for Steam Deck Game Mode",
   "type": "module",
   "scripts": {
