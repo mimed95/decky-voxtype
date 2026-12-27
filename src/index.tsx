@@ -1,488 +1,268 @@
 import {
   ButtonItem,
+  DropdownItem,
   PanelSection,
   PanelSectionRow,
   ToggleField,
-  DropdownItem,
   staticClasses,
 } from "@decky/ui";
-import {
-  addEventListener,
-  removeEventListener,
-  callable,
-  definePlugin,
-  toaster,
-} from "@decky/api";
-import { useState, useEffect, Fragment } from "react";
-import { FaMicrophone } from "react-icons/fa";
+import { definePlugin } from "@decky/api";
+import { useState, useSyncExternalStore } from "react";
 import manifest from "@decky/manifest";
 
-// --- Types ---
+import { Session, Status } from "./session";
+import { buttons, models as catalog } from "../py_modules/catalog.json";
+import { shortcutLabel, usesNavigationButton } from "./shortcuts";
 
-interface StatusResult {
-  status: string;
-  daemon_running: boolean;
-  daemon_pid: number | null;
-}
-
-interface Settings {
-  auto_start: boolean;
-  model: string;
-  gpu_enabled: boolean;
-  controller_primary: number;
-  controller_secondary: number;
-}
-
-interface DependencyCheck {
-  voxtype: boolean;
-  model_downloaded: boolean;
-}
-
-
-// --- Backend callables ---
-
-const getStatus = callable<[], StatusResult>("get_status");
-const getSettings = callable<[], Settings>("get_settings");
-const setSettings = callable<[settings: Settings], void>("set_settings");
-const startDaemon = callable<[], boolean>("start_daemon");
-const stopDaemon = callable<[], boolean>("stop_daemon");
-const recordToggle = callable<[], boolean>("record_toggle");
-const checkDependencies = callable<[], DependencyCheck>("check_dependencies");
-const downloadModel = callable<[model_name: string], boolean>("download_model");
-
-// --- Module-level mutable settings shared with the plugin-lifetime
-// controller subscription. The UI updates this via setActiveSettings()
-// whenever the user changes the PTT bindings; the subscription always
-// reads the current value.
-let activeSettings: Settings | null = null;
-function setActiveSettings(s: Settings) {
-  activeSettings = s;
-}
-
-// --- Status colors ---
-
-const STATUS_COLORS: Record<string, string> = {
-  stopped: "#6c757d",
-  idle: "#28a745",
-  recording: "#dc3545",
-  transcribing: "#ffc107",
+const statuses: Record<Status, { label: string; color: string }> = {
+  stopped: { label: "Stopped", color: "#a9b5c3" },
+  starting: { label: "Starting…", color: "#66c0f4" },
+  idle: { label: "Ready", color: "#75d991" },
+  recording: { label: "Recording", color: "#ff7272" },
+  transcribing: { label: "Transcribing…", color: "#ffd275" },
 };
 
-const STATUS_LABELS: Record<string, string> = {
-  stopped: "Stopped",
-  idle: "Ready",
-  recording: "Recording...",
-  transcribing: "Transcribing...",
-};
+const models = catalog.map(({ data, label, bytes }) => ({
+  data,
+  label,
+  size: bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + " GB" : Math.round(bytes / 1e6) + " MB",
+}));
 
-// --- Model display names ---
-
-const MODEL_OPTIONS = [
-  { value: "tiny.en", label: "Tiny (EN)" },
-  { value: "tiny", label: "Tiny (Multi)" },
-  { value: "base.en", label: "Base (EN)" },
-  { value: "base", label: "Base (Multi)" },
-  { value: "small.en", label: "Small (EN)" },
-  { value: "small", label: "Small (Multi)" },
-  { value: "medium.en", label: "Medium (EN)" },
-];
-
-// Steam Deck controller buttons — values match
-// @decky/ui ControllerInputGamepadButton enum. Frontend subscribes to
-// SteamClient.Input and calls record_toggle on press.
-const BUTTON_OPTIONS = [
-  { value: 33, label: "R4 (back grip)" },
-  { value: 32, label: "L4 (back grip)" },
-  { value: 45, label: "R5 (back grip)" },
-  { value: 44, label: "L5 (back grip)" },
-  { value: 25, label: "L3 (left stick click)" },
-  { value: 41, label: "R3 (right stick click)" },
-  { value: 28, label: "L2 (left trigger)" },
-  { value: 29, label: "R2 (right trigger)" },
-  { value: 30, label: "L1 (left shoulder)" },
-  { value: 31, label: "R1 (right shoulder)" },
-  { value: 0, label: "A" },
-  { value: 1, label: "B" },
-  { value: 2, label: "X" },
-  { value: 3, label: "Y" },
-  { value: 4, label: "D-Pad Up" },
-  { value: 5, label: "D-Pad Right" },
-  { value: 6, label: "D-Pad Down" },
-  { value: 7, label: "D-Pad Left" },
-  { value: 35, label: "View (⊟)" },
-  { value: 36, label: "Menu (☰)" },
-];
-
-const SECONDARY_OPTIONS = [
-  { value: -1, label: "None (single button)" },
-  ...BUTTON_OPTIONS,
-];
-
-// Copy text to the system clipboard. The async Clipboard API rejects with
-// NotAllowedError when invoked from a backend-event callback (no user
-// activation, document not focused) — which is exactly our path. The
-// legacy execCommand('copy') route works in Decky's CEF context and is
-// the pattern other Decky plugins (decky-lsfg-vk) use.
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  const input = document.createElement("input");
-  input.value = text;
-  input.style.position = "absolute";
-  input.style.left = "-9999px";
-  document.body.appendChild(input);
-  try {
-    input.focus();
-    input.select();
-    try {
-      if (document.execCommand("copy")) return true;
-    } catch {
-      // fall through to async API
-    }
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
-  } finally {
-    document.body.removeChild(input);
-  }
-}
-
-// --- Pulse animation style ---
-
-const PULSE_STYLE = `
-@keyframes decky-voxtype-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.4; }
-}
-`;
-
-// --- Main QAM content ---
-
-function Content() {
-  const [status, setStatus] = useState<string>("stopped");
-  const [daemonRunning, setDaemonRunning] = useState<boolean>(false);
-  const [settings, setSettingsState] = useState<Settings | null>(null);
-  const [showSettings, setShowSettings] = useState<boolean>(false);
-  const [deps, setDeps] = useState<DependencyCheck | null>(null);
-  const [downloading, setDownloading] = useState<boolean>(false);
-  const [error, setError] = useState<string>("");
-
-  // Load initial state
-  useEffect(() => {
-    (async () => {
-      try {
-        const [statusRes, settingsRes, depsRes] = await Promise.all([
-          getStatus(),
-          getSettings(),
-          checkDependencies(),
-        ]);
-        setStatus(statusRes.status);
-        setDaemonRunning(statusRes.daemon_running);
-        setSettingsState(settingsRes);
-        setDeps(depsRes);
-      } catch (e) {
-        setError(String(e));
-      }
-    })();
-  }, []);
-
-  // Event listeners
-  useEffect(() => {
-    const statusUnsub = addEventListener<[s: string]>("voxtype_status", (s) => {
-      setStatus(s);
-      if (s === "stopped") setDaemonRunning(false);
-      else setDaemonRunning(true);
-    });
-    const errorUnsub = addEventListener<[e: string]>("voxtype_error", (e) => {
-      setError(e);
-      toaster.toast({ title: "Voxtype Error", body: e });
-    });
-    const modelUnsub = addEventListener<[m: string]>("voxtype_model_downloaded", (m) => {
-      setDownloading(false);
-      toaster.toast({ title: "Voxtype", body: `Model ${m} downloaded` });
-      checkDependencies()
-        .then(setDeps)
-        .catch((err) => console.error("Voxtype dependency check failed:", err));
-    });
-
-    return () => {
-      removeEventListener("voxtype_status", statusUnsub);
-      removeEventListener("voxtype_error", errorUnsub);
-      removeEventListener("voxtype_model_downloaded", modelUnsub);
-    };
-  }, []);
-
-  // Keep module-level activeSettings in sync with React state so the
-  // plugin-lifetime controller subscription (in definePlugin) always
-  // sees the latest PTT bindings.
-  useEffect(() => {
-    if (settings) setActiveSettings(settings);
-  }, [settings]);
-
-  const handleToggleDaemon = async (enabled: boolean) => {
-    if (enabled) {
-      const ok = await startDaemon();
-      setDaemonRunning(ok);
-    } else {
-      await stopDaemon();
-      setDaemonRunning(false);
-      setStatus("stopped");
-    }
-  };
-
-  const handleRecordToggle = async () => {
-    await recordToggle();
-  };
-
-  const handleSettingsChange = async (partial: Partial<Settings>) => {
-    if (!settings) return;
-    const updated = { ...settings, ...partial };
-    setSettingsState(updated);
-    await setSettings(updated);
-  };
-
-  const handleDownloadModel = async () => {
-    if (!settings) return;
-    setDownloading(true);
-    setError("");
-    const ok = await downloadModel(settings.model);
-    if (!ok) setDownloading(false);
-  };
-
-  const statusColor = STATUS_COLORS[status] || STATUS_COLORS.stopped;
-  const statusLabel = STATUS_LABELS[status] || status;
-  const isRecording = status === "recording";
-
-  const pttLabel = status === "recording"
-    ? "Stop Recording"
-    : status === "transcribing"
-    ? "Transcribing..."
-    : "Push to Talk";
-
-  return (
-    <Fragment>
-      <style>{PULSE_STYLE}</style>
-
-      {/* Status */}
-      <PanelSection title="Status">
+function Content({ session }: { session: Session }) {
+  const panel = useSyncExternalStore(session.subscribe, session.snapshot);
+  const [showSettings, setShowSettings] = useState(false);
+  const { status, settings, deps, busy, error, recordingCommand } = panel;
+  if (!settings || !deps) {
+    return (
+      <PanelSection title="Voxtype">
         <PanelSectionRow>
-          <div className="decky-voxtype-status" style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <span style={{
-              display: "inline-block",
-              width: "10px",
-              height: "10px",
-              borderRadius: "50%",
-              backgroundColor: statusColor,
-              animation: isRecording ? "decky-voxtype-pulse 1.2s ease-in-out infinite" : "none",
-            }} />
-            <span>{statusLabel}</span>
-          </div>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Enable Voxtype"
-            checked={daemonRunning}
-            onChange={handleToggleDaemon}
-          />
+          {error ? (
+            <ButtonItem layout="below" description={error} onClick={session.load} disabled={busy}>
+              Retry
+            </ButtonItem>
+          ) : (
+            "Loading…"
+          )}
         </PanelSectionRow>
       </PanelSection>
+    );
+  }
 
-      {/* Push to Talk */}
-      {daemonRunning && (
-        <PanelSection title="Recording">
+  const enabled = status !== "stopped";
+  const active = status === "recording" || status === "transcribing";
+  const progress = deps.download_progress;
+  const downloading = progress !== null;
+  const lockModel = busy || downloading || recordingCommand || active || status === "starting";
+  const key = shortcutLabel(settings);
+  const closeFirst = usesNavigationButton(settings) ? "Close this panel. " : "";
+  const model = models.find((m) => m.data === settings.model);
+  const secondary = [
+    { data: -1, label: "None (single button)" },
+    ...buttons.filter((b) => b.data !== settings.controller_primary),
+  ];
+
+  return (
+    <>
+      <PanelSection title="Dictation">
+        <PanelSectionRow>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }} role="status">
+            <span
+              style={{ width: 10, height: 10, borderRadius: "50%", background: statuses[status].color }}
+            />
+            {statuses[status].label} · {settings.model}
+          </div>
+        </PanelSectionRow>
+        {!deps.voxtype ? (
+          <PanelSectionRow>Voxtype is missing or cannot run. Reinstall the plugin.</PanelSectionRow>
+        ) : downloading ? (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              onClick={handleRecordToggle}
-              disabled={status === "transcribing"}
+              description={
+                progress === 100
+                  ? `Verifying ${settings.model}…`
+                  : `Downloading ${settings.model} · ${progress}% of ${model?.size}`
+              }
+              onClick={session.cancel}
+              disabled={busy}
             >
-              {isRecording ? "\u23F9" : "\uD83C\uDF99"} {pttLabel}
+              Cancel download
             </ButtonItem>
           </PanelSectionRow>
-        </PanelSection>
-      )}
-
-      {/* Dependency warnings */}
-      {deps && !deps.voxtype && (
-        <PanelSection title="Setup Required">
+        ) : (
+          !deps.model_downloaded && (
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                description="Download a speech model once, then enable Voxtype. Dictation works offline."
+                onClick={session.download}
+                disabled={busy}
+              >
+                {`Download ${settings.model} (${model?.size})`}
+              </ButtonItem>
+            </PanelSectionRow>
+          )
+        )}
+        <PanelSectionRow>
+          <ToggleField
+            label="Enable Voxtype"
+            checked={enabled}
+            disabled={busy || downloading || (!enabled && (!deps.voxtype || !deps.model_downloaded))}
+            onChange={session.setEnabled}
+          />
+        </PanelSectionRow>
+        {enabled && (
           <PanelSectionRow>
-            <div style={{ color: "#ffc107", fontSize: "13px" }}>
-              voxtype binary not found. Please reinstall the plugin or place the binary in bin/.
-            </div>
-          </PanelSectionRow>
-        </PanelSection>
-      )}
-
-      {deps && deps.voxtype && !deps.model_downloaded && (
-        <PanelSection title="Model Required">
-          <PanelSectionRow>
-            <div style={{ color: "#ffc107", fontSize: "13px", marginBottom: "8px" }}>
-              Model not downloaded yet. Download it to start transcribing.
-            </div>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ButtonItem layout="below" onClick={handleDownloadModel} disabled={downloading}>
-              {downloading ? "Downloading..." : `Download ${settings?.model || "base.en"}`}
+            <ButtonItem
+              layout="below"
+              description={
+                panel.controllerAvailable
+                  ? `${closeFirst}Press ${key} once to start and again to finish. Paste the copied text in any field.`
+                  : "Steam Input is unavailable. Use this button to start and finish."
+              }
+              onClick={session.record}
+              disabled={recordingCommand || status === "starting" || status === "transcribing"}
+            >
+              {status === "idle"
+                ? "Start recording"
+                : status === "recording"
+                  ? "Stop and transcribe"
+                  : statuses[status].label}
             </ButtonItem>
           </PanelSectionRow>
-        </PanelSection>
-      )}
-
-      {/* Error */}
-      {error && (
-        <PanelSection>
+        )}
+        {panel.copyFailed && (
           <PanelSectionRow>
-            <div style={{ color: "#dc3545", fontSize: "12px" }}>{error}</div>
+            <ButtonItem layout="below" onClick={session.retryCopy}>
+              Retry copy
+            </ButtonItem>
           </PanelSectionRow>
-        </PanelSection>
-      )}
+        )}
+        {error && (
+          <PanelSectionRow>
+            <div role="alert" style={{ color: "#ff9999", fontSize: 13, overflowWrap: "anywhere" }}>
+              {error}
+            </div>
+          </PanelSectionRow>
+        )}
+      </PanelSection>
 
-      {/* Settings toggle */}
       <PanelSection>
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={() => setShowSettings(!showSettings)}>
-            {showSettings ? "Hide Settings" : "Show Settings"}
+            {showSettings ? "Hide settings" : "Show settings"}
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
 
-      {/* Settings panel */}
-      {showSettings && settings && (
-        <PanelSection title="Settings">
-          <PanelSectionRow>
-            <DropdownItem
-              label="Model"
-              rgOptions={MODEL_OPTIONS.map((m) => ({ data: m.value, label: m.label }))}
-              selectedOption={settings.model}
-              onChange={(opt) => handleSettingsChange({ model: opt.data })}
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <DropdownItem
-              label="PTT Button"
-              rgOptions={BUTTON_OPTIONS.map((b) => ({ data: b.value, label: b.label }))}
-              selectedOption={settings.controller_primary}
-              onChange={(opt) => handleSettingsChange({ controller_primary: opt.data })}
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <DropdownItem
-              label="PTT Chord (optional)"
-              rgOptions={SECONDARY_OPTIONS.map((b) => ({ data: b.value, label: b.label }))}
-              selectedOption={settings.controller_secondary}
-              onChange={(opt) => handleSettingsChange({ controller_secondary: opt.data })}
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField
-              label="Auto-start on boot"
-              checked={settings.auto_start}
-              onChange={(v) => handleSettingsChange({ auto_start: v })}
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField
-              label="GPU acceleration (Vulkan)"
-              description="Use the Vulkan-enabled voxtype binary for faster transcription."
-              checked={settings.gpu_enabled}
-              onChange={(v) => handleSettingsChange({ gpu_enabled: v })}
-            />
-          </PanelSectionRow>
-
-          {/* Download model button */}
-          <PanelSectionRow>
-            <ButtonItem layout="below" onClick={handleDownloadModel} disabled={downloading}>
-              {downloading ? "Downloading..." : "Download Model"}
-            </ButtonItem>
-          </PanelSectionRow>
-        </PanelSection>
+      {showSettings && (
+        <>
+          <PanelSection title="How to dictate">
+            <PanelSectionRow>
+              <ol style={{ fontSize: 14, lineHeight: 1.5, paddingLeft: 20, margin: 0 }}>
+                <li>Download a model and enable Voxtype.</li>
+                <li>
+                  {closeFirst}Press <strong>{key}</strong> once. Speak when you see “Listening”.
+                </li>
+                <li>
+                  Press <strong>{key}</strong> again to finish, or wait for the 60-second limit.
+                </li>
+                <li>After “Copied to clipboard”, focus a text field and choose Paste.</li>
+              </ol>
+            </PanelSectionRow>
+          </PanelSection>
+          <PanelSection title="Settings">
+            <PanelSectionRow>
+              <DropdownItem
+                label="Recording button"
+                rgOptions={buttons}
+                selectedOption={settings.controller_primary}
+                disabled={busy}
+                onChange={(option) => session.save({ controller_primary: option.data })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <DropdownItem
+                label="Second button"
+                description="Optional. Press both buttons together to start or finish."
+                rgOptions={secondary}
+                selectedOption={settings.controller_secondary}
+                disabled={busy}
+                onChange={(option) => session.save({ controller_secondary: option.data })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <DropdownItem
+                label="Model"
+                description="Multilingual models detect the language. Larger models use more memory."
+                rgOptions={models}
+                selectedOption={settings.model}
+                disabled={lockModel}
+                onChange={(option) => session.save({ model: option.data })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="GPU acceleration"
+                description={
+                  deps.gpu_paused && settings.gpu_enabled
+                    ? "CPU selected after a GPU error. Switch this off and on to retry Vulkan."
+                    : !enabled || !settings.gpu_enabled || deps.gpu_active === null
+                      ? "Use Vulkan when available. Falls back to the CPU."
+                      : deps.gpu_active
+                        ? "Last transcription used Vulkan."
+                        : "Vulkan unavailable. Last transcription used the CPU."
+                }
+                checked={settings.gpu_enabled}
+                disabled={lockModel}
+                onChange={(gpu_enabled) => session.save({ gpu_enabled })}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Auto-start"
+                description="Enable on plugin load if the selected model is installed."
+                checked={settings.auto_start}
+                disabled={busy}
+                onChange={(auto_start) => session.save({ auto_start })}
+              />
+            </PanelSectionRow>
+            {deps.model_downloaded && !downloading && (
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  description="Disable Voxtype first to replace a damaged model."
+                  disabled={enabled || lockModel}
+                  onClick={session.download}
+                >
+                  {`Re-download ${settings.model} (${model?.size})`}
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
+          </PanelSection>
+        </>
       )}
-    </Fragment>
+    </>
   );
 }
 
 export default definePlugin(() => {
-  console.log("Voxtype plugin initializing");
-
-  // Seed activeSettings so PTT works immediately — even before the user
-  // first opens the Decky menu.
-  getSettings()
-    .then(setActiveSettings)
-    .catch((e) => console.error("Voxtype: initial getSettings failed:", e));
-
-  // Plugin-lifetime PTT subscription. Lives outside the React tree so
-  // it survives the Decky menu closing (the UI component unmounts).
-  const pressed = new Set<number>();
-  let wasBoth = false;
-  const controllerSub = SteamClient.Input.RegisterForControllerInputMessages(
-    (_idx: number, button: number, isPressed: boolean) => {
-      const s = activeSettings;
-      if (!s) return;
-      const primary = s.controller_primary;
-      const secondary = s.controller_secondary ?? -1;
-      if (primary < 0) return;
-      if (button !== primary && button !== secondary) return;
-
-      if (isPressed) pressed.add(button);
-      else pressed.delete(button);
-
-      if (secondary < 0) {
-        if (isPressed && button === primary) recordToggle();
-      } else {
-        const bothNow = pressed.has(primary) && pressed.has(secondary);
-        if (bothNow && !wasBoth) recordToggle();
-        wasBoth = bothNow;
-      }
-    },
-  );
-
-  // Plugin-lifetime transcription handler so the clipboard write fires
-  // regardless of whether the Decky menu is open.
-  const completeUnsub = addEventListener<[text: string]>(
-    "voxtype_transcription_complete",
-    async (text) => {
-      if (!text) {
-        toaster.toast({ title: "Voxtype", body: "(empty transcription)" });
-        return;
-      }
-      const ok = await copyTextToClipboard(text);
-      const preview = text.length > 80 ? text.slice(0, 77) + "..." : text;
-      toaster.toast({
-        title: ok ? "Voxtype" : "Voxtype (clipboard failed)",
-        body: preview,
-      });
-    },
-  );
-
-  // Plugin-lifetime status toast: notify the user when recording starts
-  // so they know when to speak. Fires on every idle → recording
-  // transition regardless of whether the Decky menu is open.
-  let lastStatus: string = "stopped";
-  const statusToastUnsub = addEventListener<[s: string]>(
-    "voxtype_status",
-    (s) => {
-      if (s === "recording" && lastStatus !== "recording") {
-        toaster.toast({
-          title: "Voxtype",
-          body: "Listening to voice input",
-          duration: 1000,
-        });
-      }
-      lastStatus = s;
-    },
-  );
-
+  const session = new Session();
   return {
     name: manifest.name,
     titleView: <div className={staticClasses.Title}>Voxtype</div>,
-    content: <Content />,
-    icon: <FaMicrophone />,
-    onDismount() {
-      console.log("Voxtype plugin unloading");
-      controllerSub.unregister();
-      removeEventListener("voxtype_transcription_complete", completeUnsub);
-      removeEventListener("voxtype_status", statusToastUnsub);
-    },
+    content: <Content session={session} />,
+    icon: (
+      <svg width="1em" height="1em" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <rect x="8" y="1" width="8" height="14" rx="4" />
+        <path
+          d="M4 10v1a8 8 0 0 0 16 0v-1M12 19v3m-4 0h8"
+          stroke="currentColor"
+          strokeWidth="2"
+          fill="none"
+        />
+      </svg>
+    ),
+    onDismount: session.dispose,
   };
 });

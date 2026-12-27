@@ -1,50 +1,74 @@
-name: Build plugin zip
+name: Test and package Voxtype
 
 on:
   push:
-    branches: ["**"]
-    tags: ["**"]
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      archive: ${{ steps.package.outputs.archive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+      - name: Build and verify the installable ZIP
+        id: package
+        run: |
+          scripts/pack.sh dist-pkg
+          archive=$(basename dist-pkg/*.zip)
+          unzip -t "dist-pkg/$archive"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      # Manual builds exercise the bundled executable and a real CPU
+      # transcription. Ordinary PRs do not depend on the model host.
+      - name: Test packaged dictation on Linux
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2t64 libvulkan1 espeak-ng sox
+          bin/voxtype --version
+          pnpm run test:linux
+
+      # The plugin is already a ZIP. Upload it directly for one-step sideloading.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist-pkg/${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version: "20"
+          name: ${{ needs.build.outputs.archive }}
+          skip-decompress: true
 
-      - name: Install pnpm
-        run: npm install -g pnpm@9
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build frontend
-        run: pnpm run build
-
-      - name: Package plugin zip
-        run: scripts/pack.sh dist-pkg
-
-      - name: Extract plugin metadata
-        id: meta
-        run: |
-          echo "name=$(jq -r .name plugin.json)" >> "$GITHUB_OUTPUT"
-          echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v4
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          name: ${{ steps.meta.outputs.name }}-v${{ steps.meta.outputs.version }}
-          path: dist-pkg/${{ steps.meta.outputs.name }}-v${{ steps.meta.outputs.version }}.zip
-          if-no-files-found: error
-
-      - name: Attach zip to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist-pkg/${{ steps.meta.outputs.name }}-v${{ steps.meta.outputs.version }}.zip
+          files: ${{ needs.build.outputs.archive }}
+          fail_on_unmatched_files: true
