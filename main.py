@@ -416,13 +416,14 @@ class Plugin:
     async def _fetch_model(self, model_name: str) -> None:
         config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
         size, _ = config.MODELS[model_name]
-        if shutil.disk_usage(config.MODEL_DIR).free < size:
-            raise OSError("Not enough free space for this model.")
         name = f"ggml-{model_name}.bin"
-        # Stage beside the destination so even a failed repair, cancellation
-        # or checksum error leaves an existing model intact.
-        with tempfile.TemporaryDirectory(dir=config.MODEL_DIR) as tmp:
-            path = Path(tmp) / name
+        # Reclaim abandoned bytes before checking space. Install atomically
+        # only after the new model has passed verification.
+        with config.model_staging() as path:
+            if path is None:
+                raise RuntimeError("A model download is already running.")
+            if shutil.disk_usage(config.MODEL_DIR).free < size:
+                raise OSError("Not enough free space for this model.")
             proc = await spawn(
                 "curl",
                 "--disable",
@@ -475,6 +476,12 @@ class Plugin:
             path.replace(config.MODEL_DIR / name)
 
     async def _main(self) -> None:
+        if config.MODEL_DIR.is_dir():
+            try:
+                with config.model_staging():
+                    pass  # Reclaim a partial transfer left by an interrupted session.
+            except OSError as exc:
+                decky.logger.warning("Cannot clean up the previous model download: %s", exc)
         binary = config.VOXTYPE_BIN
         if binary.is_file() and not os.access(binary, os.X_OK):
             try:

@@ -371,6 +371,65 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[-1], ("voxtype_model_downloaded", "base.en"))
         self.assertEqual(self.model.read_bytes(), MODEL)
 
+    async def test_abandoned_transfer_reclaimed_on_startup_and_before_free_space_check(self):
+        # Hard exit skips Python cleanup, just like a killed Decky backend.
+        script = """
+import asyncio, os, sys
+from pathlib import Path
+sys.path.insert(0, "tests")
+from test_backend import config, main, MODEL_ID
+config.MODEL_DIR = Path(sys.argv[1])
+config.MODELS["tiny"] = MODEL_ID
+async def interrupted(*args, **kwargs):
+    Path(args[args.index("--output") + 1]).write_bytes(b"partial")
+    os._exit(47)
+main.spawn = interrupted
+asyncio.run(main.Plugin().download_model("tiny"))
+"""
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, str(config.MODEL_DIR), cwd=ROOT
+        )
+        self.assertEqual(await child.wait(), 47)
+        (partial,) = [p for p in config.MODEL_DIR.rglob("*") if p.is_file() and p != self.model]
+        self.assertEqual(partial.read_bytes(), b"partial")
+        unrelated = config.MODEL_DIR / "another-download.part"
+        unrelated.write_bytes(b"keep")
+        self.plugin.settings["auto_start"] = False
+        await self.plugin._main()
+        self.assertFalse(partial.exists())
+        self.assertEqual(self.model.read_bytes(), MODEL)
+        partial.write_bytes(b"partial")
+        self.curl('printf "lmggtest model" > "$2"')
+
+        def constrained_disk(_):
+            return types.SimpleNamespace(free=0 if partial.exists() else len(MODEL))
+
+        with patch("shutil.disk_usage", side_effect=constrained_disk):
+            self.assertTrue(await self.plugin.download_model("tiny"))
+        self.assertFalse(partial.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+        self.assertEqual((config.MODEL_DIR / "ggml-tiny.bin").read_bytes(), MODEL)
+
+    async def test_another_backend_cannot_clean_or_replace_an_active_download(self):
+        self.curl('printf "lmgg" > "$2"\nexec sleep 30')
+        transfer = asyncio.create_task(self.plugin.download_model("base.en"))
+        await self.until(lambda: self.plugin._progress and self.plugin._progress > 0)
+        (partial,) = [p for p in config.MODEL_DIR.rglob("*") if p.is_file() and p != self.model]
+        other = main.Plugin()
+        self.addAsyncCleanup(other._unload)
+        other.settings["auto_start"] = False
+        await other._main()
+        self.assertEqual(partial.read_bytes(), b"lmgg")
+        with patch("main.spawn") as spawn:
+            self.assertFalse(await other.download_model("tiny"))
+            spawn.assert_not_called()
+        self.assertEqual(partial.read_bytes(), b"lmgg")
+        self.assertTrue(await self.plugin.cancel_download())
+        self.assertFalse(await transfer)
+        self.assertEqual(list(config.MODEL_DIR.iterdir()), [self.model])
+        self.curl('printf "lmggtest model" > "$2"')
+        self.assertTrue(await other.download_model("tiny"))
+
     async def test_download_interlock_and_unload(self):
         self.curl('echo $$ > "$XDG_RUNTIME_DIR/curl-pid"\nexec sleep 30')
         first = asyncio.create_task(self.plugin.download_model("base.en"))

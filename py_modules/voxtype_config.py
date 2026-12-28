@@ -1,8 +1,11 @@
 """Settings, model metadata and private configuration for the Decky daemon."""
 
+import fcntl
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from string import Template
 from tempfile import NamedTemporaryFile
@@ -89,6 +92,28 @@ def write_settings(settings: dict) -> None:
             path.replace(SETTINGS_PATH)
         finally:
             path.unlink(missing_ok=True)
+
+
+@contextmanager
+def model_staging() -> Iterator[Path | None]:
+    """Reserve one partial file, or yield None while another backend owns it."""
+    # A directory lock survives cancellation but is released by the OS on
+    # process exit. Never scan or recursively delete arbitrary temp folders.
+    directory = os.open(MODEL_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
+        path = MODEL_DIR / ".decky-voxtype-download.part"
+        path.unlink(missing_ok=True)
+        try:
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+    finally:
+        os.close(directory)
 
 
 def find_model(name: str) -> Path | None:
