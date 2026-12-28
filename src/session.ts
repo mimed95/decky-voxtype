@@ -39,7 +39,6 @@ interface PanelState {
 
 const getSnapshot = callable<[], Snapshot>("get_snapshot");
 const setSettings = callable<[patch: Partial<Settings>], Snapshot>("set_settings");
-const getStatus = callable<[], { status: Status }>("get_status");
 const setEnabled = callable<[enabled: boolean], Snapshot>("set_enabled");
 const recordStart = callable<[], boolean>("record_start");
 const recordStop = callable<[], boolean>("record_stop");
@@ -288,8 +287,13 @@ export class Session {
       // A late Stop after an automatic timeout must never start the microphone.
       await (status === "idle" ? recordStart() : recordStop());
       if (!this.disposed && version === this.statusVersion) {
-        const latest = await getStatus();
-        if (!this.disposed && version === this.statusVersion) this.receiveStatus(latest.status);
+        // A missed automatic stop can leave a completed dictation waiting.
+        // Reconcile just these fields so an in-flight remap stays intact.
+        const revision = this.transcripts.revision;
+        const latest = await getSnapshot();
+        if (this.disposed || version !== this.statusVersion) return;
+        this.receiveStatus(latest.status);
+        if (revision === this.transcripts.revision) this.transcripts.receive(latest.pending_transcript);
       }
     } catch (error) {
       this.fail(error);

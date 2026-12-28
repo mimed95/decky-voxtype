@@ -78,8 +78,6 @@ function host(t, settings = {}, overrides = {}) {
         case "set_settings":
           Object.assign(snapshot.settings, args[0]);
           return structuredClone(snapshot);
-        case "get_status":
-          return { status: snapshot.status };
         case "get_transcript":
           this.fetches.push(args[0]);
           return snapshot.pending_transcript?.id === args[0] ? this.text : null;
@@ -599,23 +597,19 @@ test("the download stays cancellable across panel mounts and saves", async (t) =
 
 test("a stale rejected recording cannot roll back a remap or a newer status", async (t) => {
   let finish;
-  const h = host(
-    t,
-    {},
-    {
-      record_start: () => false,
-      get_status: () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    },
-  );
+  const overrides = { record_start: () => false };
+  const h = host(t, {}, overrides);
   await tick();
+  const old = structuredClone(h.snapshot);
+  overrides.get_snapshot = () =>
+    new Promise((resolve) => {
+      finish = () => resolve({ ...old, status: "stopped" });
+    });
   const record = h.session.record();
   await tick();
   await h.session.save({ controller_primary: 44 });
   h.emit("status", "recording");
-  finish({ status: "stopped" });
+  finish();
   await record;
   assert.equal(h.session.snapshot().status, "recording");
   assert.equal(h.session.snapshot().settings.controller_primary, 44);
@@ -701,9 +695,12 @@ test("a Stop click after the backend's automatic stop never starts another recor
   const stop = controls(h.panel()).find((p) => p.children === "Stop and transcribe");
   // The backend has reached its time limit. Its idle notification is late.
   h.snapshot.status = "idle";
+  h.finish("timeout", false);
   await stop.onClick();
   assert.deepEqual(calls, ["stop"]);
   assert.equal(h.session.snapshot().status, "idle");
+  assert.ok(controls(h.panel()).some((p) => p.children === "Copy last dictation"));
+  assert.deepEqual(h.fetches, []);
   // React may also dispatch a click captured before a rerender.
   await stop.onClick();
   assert.deepEqual(calls, ["stop"]);
