@@ -43,7 +43,9 @@ Changing the model or GPU setting restarts an idle daemon. Selecting a model tha
 
 The microphone uses the system’s default input. Voxtype loads the model on demand and releases it after transcription. A private runtime directory keeps the plugin’s configuration, signals, and output separate from desktop Voxtype. The plugin turns off dictation history, failed recording storage, and desktop transcript notifications. It removes the temporary transcript files after reading them.
 
-Anyone with access to your clipboard or clipboard history may be able to read a dictation. Avoid dictating secrets. If Steam denies a copy, the plugin keeps the text in memory for **Retry copy** until the next recording or plugin unload.
+The plugin holds one pending dictation in memory for up to two minutes. It clears that result when a copy succeeds, a new recording starts, or the plugin unloads. Decky notifications and panel snapshots carry only a random result ID and expiry time. The panel requests the text separately and confirms a successful copy.
+
+Anyone with access to your clipboard, clipboard history or Decky’s frontend debugging console may be able to read a dictation. Avoid dictating secrets.
 
 The following paths assume Decky’s standard installation under `~/homebrew`.
 
@@ -53,7 +55,7 @@ The following paths assume Decky’s standard installation under `~/homebrew`.
 | Downloaded models | `~/homebrew/data/decky-voxtype/models/` |
 | Most recent daemon log | `~/homebrew/logs/decky-voxtype/voxtype-daemon.log` |
 
-Downloads come from [ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/5359861c739e955e79d9a303bcbc70fb988958b1). Each new file must match its expected size and SHA-256 before installation. Existing compatible models in `$XDG_DATA_HOME/voxtype/models` or `~/.local/share/voxtype/models` can be reused in place. The plugin leaves the desktop configuration and models alone.
+Downloads come from [ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/5359861c739e955e79d9a303bcbc70fb988958b1). Each new file must match its expected size and SHA-256 before installation. After an interrupted download, the plugin reclaims its partial file on startup or before the next download. Existing compatible models in `$XDG_DATA_HOME/voxtype/models` or `~/.local/share/voxtype/models` can be reused in place. The plugin leaves the desktop configuration and models alone.
 
 ## Troubleshooting
 
@@ -61,7 +63,8 @@ Downloads come from [ggerganov/whisper.cpp on Hugging Face](https://huggingface.
 | --- | --- |
 | Shortcut does nothing | Wait for **Ready**, then try **Start recording**. Check your Steam Input layout for conflicts or choose a chord. |
 | No text appears | Check the default input, mute state and microphone level. Speak after **Listening** and press the shortcut again. Silence leaves the clipboard unchanged. |
-| Copy failed | Open the panel and select **Retry copy** before starting another recording. |
+| Copy failed | Open the panel and select **Retry copy** within two minutes, before starting another recording. |
+| Decky disconnected during dictation | Reopen the panel within two minutes and select **Copy last dictation**. A recovered result waits for your click so it won’t replace newer clipboard contents. |
 | Poor recognition | Choose a multilingual model if you speak a language other than English, or try a larger model. |
 | Download fails | Check connectivity and free space. A repair needs room for a second copy until verification completes. |
 | Daemon stops or transcription fails | Turn GPU acceleration off, try Tiny, and check the daemon log. For a damaged model, disable Voxtype and choose **Re-download** in settings. |
@@ -83,7 +86,9 @@ pnpm run package
 
 `pnpm run package` produces `dist-pkg/decky-voxtype-v<version>.zip`. The packer downloads the pinned x86-64 AVX2 executable and verifies its SHA-256 even when cached. This build includes both CPU and runtime-loaded Vulkan support. The packaged manifest omits the download instructions so Decky only fetches the executable once as part of the archive. The model weights are separate.
 
-To copy the ZIP to a Deck with SSH enabled, run `scripts/deploy.sh deck@steamdeck.local --copy-only` and install it through Decky. For development, `scripts/deploy.sh deck@steamdeck.local` also extracts the ZIP and installs its contents into the plugin directory using remote sudo. Reload the plugin in Decky after a direct installation. The script accepts SSH aliases and uses your normal SSH authentication.
+To copy the ZIP to a Deck with SSH enabled, run `scripts/deploy.sh --copy-only` and install it through Decky. The default destination is `deck@steamdeck.local`. For another destination, use `scripts/deploy.sh my-deck --copy-only`. The script accepts SSH aliases and uses your normal SSH authentication.
+
+For development, `scripts/deploy.sh deck@steamdeck.local` also extracts the ZIP and installs its contents into the plugin directory using remote sudo. Reload the plugin in Decky after a direct installation.
 
 ### Integration checks
 
