@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -97,15 +98,24 @@ async def smoke(home: Path, args: argparse.Namespace) -> None:
     import main
 
     plugin = main.Plugin()
-    await plugin.set_settings({"model": "tiny.en", "gpu_enabled": args.vulkan})
+    model = plugin.settings["model"]
     if args.model:
-        config.verify_model(args.model, "tiny.en")
+        # Keep existing offline Tiny fixtures usable without making them the
+        # only model tested. Identify the candidate by size, then verify its hash.
+        size = args.model.stat().st_size
+        matches = [name for name, (expected, _) in config.MODELS.items() if expected == size]
+        if len(matches) != 1:
+            raise ValueError("Expected a complete Whisper model from the plugin catalog.")
+        model = matches[0]
+        config.verify_model(args.model, model)
         config.MODEL_DIR.mkdir()
-        (config.MODEL_DIR / "ggml-tiny.en.bin").symlink_to(args.model.resolve())
+        (config.MODEL_DIR / f"ggml-{model}.bin").symlink_to(args.model.resolve())
     else:
-        assert await plugin.download_model("tiny.en")
+        assert await plugin.download_model(model)
         while not events.empty():
             events.get_nowait()
+    print("Testing speech model", model, flush=True)
+    await plugin.set_settings({"model": model, "gpu_enabled": args.vulkan})
 
     ready = asyncio.Event()
     fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
@@ -124,18 +134,26 @@ async def smoke(home: Path, args: argparse.Namespace) -> None:
             if status == "transcribing":
                 status = await expect("voxtype_status")
             assert status == "idle"
+            assert not await plugin.record_stop(), "A delayed Stop must leave the microphone idle"
             ref = await expect("voxtype_transcript_ready")
             assert ref == (await plugin.get_snapshot())["pending_transcript"]
             if speech:
                 assert set(ref) == {"id", "expires_at"}
                 text = await plugin.get_transcript(ref["id"])
                 print("Synthetic speech produced", repr(text), flush=True)
-                assert any(word in text.lower() for word in ("bicycle", "garden", "gate", "blue"))
+                words = set(re.findall(r"\w+", text.lower()))
+                assert len(words & {"bicycle", "garden", "gate", "blue"}) >= 2
+                assert text not in config.DAEMON_LOG.read_text(errors="replace")
                 assert await plugin.acknowledge_transcript(ref["id"])
                 assert await plugin.get_transcript(ref["id"]) is None
             else:
                 assert ref is None, "Silence reused an earlier result"
-            for filename in ("transcription.txt", "last-transcript"):
+            for filename in (
+                "transcription.txt",
+                "transcription.txt.done",
+                "last-transcript",
+                "outcome.json",
+            ):
                 assert not list(home.rglob(filename))
     except BaseException:
         if config.DAEMON_LOG.exists():
@@ -154,7 +172,9 @@ async def smoke(home: Path, args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip", type=Path)
-    parser.add_argument("--model", type=Path, help="Local ggml-tiny.en.bin, downloaded if omitted")
+    parser.add_argument(
+        "--model", type=Path, help="Local catalog model, default downloaded if omitted"
+    )
     parser.add_argument("--vulkan", action="store_true", help="Enable automatic Vulkan selection")
     with tempfile.TemporaryDirectory() as tmp:
         asyncio.run(smoke(Path(tmp), parser.parse_args()))

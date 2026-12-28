@@ -92,7 +92,7 @@ For development, `scripts/deploy.sh deck@steamdeck.local` also extracts the ZIP 
 
 ### Integration checks
 
-After packaging on x86-64 Linux, run `pnpm run test:linux` with ALSA, eSpeak NG, and SoX installed. The test extracts the ZIP, synthesizes speech, feeds a virtual ALSA input, and checks transcription, silence, temporary file cleanup, and shutdown. It downloads Tiny English into a temporary directory. Add `--model /path/to/ggml-tiny.en.bin` for an offline run or `--vulkan` to allow Vulkan selection. Check the reported device to distinguish Vulkan from CPU fallback.
+After packaging on x86-64 Linux, run `pnpm run test:linux` with ALSA, eSpeak NG, and SoX installed. The test extracts the ZIP, synthesizes speech, feeds a virtual ALSA input, and checks transcription, a delayed Stop, silence, temporary file cleanup, and shutdown. It downloads the default Base English model into a temporary directory. Add `--model /path/to/ggml-tiny.en.bin` to use a local model from the catalog or `--vulkan` to allow Vulkan selection. Check the reported device to distinguish Vulkan from CPU fallback.
 
 CI tests and packages pushes and pull requests. A manual workflow run also checks the executable and runs the Linux integration test. A tag push attaches the installable ZIP to a GitHub release.
 
