@@ -3,15 +3,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if (( $# > 2 )) || [[ $# -eq 2 && "${2:-}" != --copy-only ]]; then
+deploy_usage() {
     echo "Usage: scripts/deploy.sh [user@hostname] [--copy-only]" >&2
     exit 1
-fi
-target="${1:-deck@steamdeck.local}"
-if [[ ! "$target" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]]; then
-    echo "Expected an SSH alias or user@hostname" >&2
-    exit 1
-fi
+}
+
+target=""
+copy_only=0
+for arg in "$@"; do
+    case "$arg" in
+        --copy-only)
+            (( copy_only == 0 )) || deploy_usage
+            copy_only=1
+            ;;
+        *)
+            [[ -z "$target" && "$arg" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || deploy_usage
+            target="$arg"
+            ;;
+    esac
+done
+target="${target:-deck@steamdeck.local}"
 version=$(node -p "require('./package.json').version")
 [[ "$version" =~ ^[0-9][A-Za-z0-9._-]*$ ]]
 archive="decky-voxtype-v$version.zip"
@@ -21,7 +32,7 @@ if [[ ! -f "dist-pkg/$archive" ]]; then
 fi
 
 scp "dist-pkg/$archive" "$target:$archive"
-if [[ "${2:-}" == "--copy-only" ]]; then
+if (( copy_only )); then
     exit 0
 fi
 
