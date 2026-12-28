@@ -40,7 +40,8 @@ const getSnapshot = callable<[], Snapshot>("get_snapshot");
 const setSettings = callable<[patch: Partial<Settings>], Snapshot>("set_settings");
 const getStatus = callable<[], { status: Status }>("get_status");
 const setEnabled = callable<[enabled: boolean], Snapshot>("set_enabled");
-const recordToggle = callable<[], boolean>("record_toggle");
+const recordStart = callable<[], boolean>("record_start");
+const recordStop = callable<[], boolean>("record_stop");
 const downloadModel = callable<[name: string], boolean>("download_model");
 const cancelDownload = callable<[], boolean>("cancel_download");
 
@@ -61,6 +62,8 @@ export class Session {
   private cleanup: Array<() => void> = [];
   private shortcut = new Shortcut();
   private statusVersion = 0;
+  private checking = false;
+  private checkTimer?: ReturnType<typeof setTimeout>;
   private downloadVersion = 0;
   private dependencyEvents: Partial<Dependencies> = {};
   private disposed = false;
@@ -69,8 +72,9 @@ export class Session {
 
   snapshot = () => this.state;
   subscribe = (listener: () => void) => {
-    if (!this.listeners.size && this.state.settings && usesNavigationButton(this.state.settings)) {
-      this.shortcut.reset();
+    if (!this.listeners.size && this.state.settings) {
+      if (usesNavigationButton(this.state.settings)) this.shortcut.reset();
+      void this.reconcile();
     }
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -87,7 +91,45 @@ export class Session {
       this.shortcut.reset();
     }
     this.state = { ...this.state, ...patch };
+    if (patch.status) this.scheduleCheck();
     this.listeners.forEach((listener) => listener());
+  }
+
+  // Decky replays pending RPCs on reconnect, but can drop event notifications.
+  // Recheck transient states even when the panel is closed. No idle polling.
+  private scheduleCheck() {
+    const { status } = this.state;
+    if (this.disposed || status === "idle" || status === "stopped") {
+      clearTimeout(this.checkTimer);
+      this.checkTimer = undefined;
+    } else if (!this.checking && this.checkTimer === undefined) {
+      this.checkTimer = setTimeout(() => {
+        this.checkTimer = undefined;
+        void this.reconcile();
+      }, 5000);
+    }
+  }
+
+  private async reconcile() {
+    if (this.disposed || this.checking) return;
+    const before = this.state;
+    if (before.busy || before.recordingCommand) {
+      this.scheduleCheck();
+      return;
+    }
+    this.checking = true;
+    try {
+      const data = await getSnapshot();
+      // An event or optimistic edit that arrived in the meantime takes precedence.
+      if (this.disposed || this.state !== before) return;
+      if (data.status !== before.status) this.receiveStatus(data.status);
+      this.update(data);
+    } catch (error) {
+      if (this.state === before && this.listeners.size && !before.error) this.fail(error);
+    } finally {
+      this.checking = false;
+      this.scheduleCheck();
+    }
   }
 
   private updateDependencies(patch: Partial<Dependencies>) {
@@ -105,7 +147,8 @@ export class Session {
   }
 
   private fail = (error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
+    const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    const message = detail.trim() || "Voxtype could not complete the request. Please try again.";
     this.update({ error: message });
     this.notify(message);
   };
@@ -119,20 +162,22 @@ export class Session {
     this.cleanup.push(() => removeEventListener(event, listener));
   }
 
+  private receiveStatus(status: Status) {
+    this.statusVersion++;
+    if (this.state.status === status) return;
+    if (status === "recording") {
+      this.copyVersion++;
+      this.retryText = "";
+      this.update({ status, copyFailed: false, error: "" });
+      const key = this.state.settings && shortcutLabel(this.state.settings);
+      this.notify(key ? `Listening. Press ${key} again to finish.` : "Listening. Press again to finish.");
+    } else {
+      this.update({ status });
+    }
+  }
+
   constructor() {
-    this.listen<Status>("voxtype_status", (status) => {
-      this.statusVersion++;
-      if (this.state.status === status) return;
-      if (status === "recording") {
-        this.copyVersion++;
-        this.retryText = "";
-        this.update({ status, copyFailed: false, error: "" });
-        const key = this.state.settings && shortcutLabel(this.state.settings);
-        this.notify(key ? `Listening. Press ${key} again to finish.` : "Listening. Press again to finish.");
-      } else {
-        this.update({ status });
-      }
-    });
+    this.listen<Status>("voxtype_status", (status) => this.receiveStatus(status));
     this.listen<string>("voxtype_error", this.fail);
     this.listen<boolean>("voxtype_gpu_active", (gpu_active) => this.updateDependencies({ gpu_active }));
     this.listen<number | null>("voxtype_download_progress", (download_progress) => {
@@ -172,6 +217,7 @@ export class Session {
 
   dispose = () => {
     this.disposed = true;
+    clearTimeout(this.checkTimer);
     this.retryText = "";
     this.listeners.clear();
     for (const unsubscribe of this.cleanup) {
@@ -222,15 +268,23 @@ export class Session {
     await this.refresh(() => setSettings(patch), { ...previous, ...patch });
   };
 
-  record = async () => {
+  record = async (expected = this.state.status) => {
     const { status, recordingCommand } = this.state;
-    if (recordingCommand || (status !== "idle" && status !== "recording")) return;
+    if (
+      this.disposed ||
+      expected !== status ||
+      recordingCommand ||
+      (status !== "idle" && status !== "recording")
+    )
+      return;
     this.update({ recordingCommand: true, error: "" });
     try {
       const version = this.statusVersion;
-      if (!(await recordToggle()) && version === this.statusVersion) {
+      // A late Stop after an automatic timeout must never start the microphone.
+      await (status === "idle" ? recordStart() : recordStop());
+      if (!this.disposed && version === this.statusVersion) {
         const latest = await getStatus();
-        if (version === this.statusVersion) this.update({ status: latest.status });
+        if (!this.disposed && version === this.statusVersion) this.receiveStatus(latest.status);
       }
     } catch (error) {
       this.fail(error);

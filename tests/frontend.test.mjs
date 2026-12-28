@@ -76,7 +76,8 @@ function host(t, settings = {}, overrides = {}) {
           return structuredClone(snapshot);
         case "get_status":
           return { status: snapshot.status };
-        case "record_toggle":
+        case "record_start":
+        case "record_stop":
           this.toggles++;
           return true;
         default:
@@ -305,7 +306,7 @@ test("controller RPCs serialize and recover from rejections", async (t) => {
     t,
     {},
     {
-      record_toggle: () =>
+      record_start: () =>
         ++calls === 1
           ? new Promise((_, no) => {
               reject = no;
@@ -473,7 +474,7 @@ test("a stale rejected recording cannot roll back a remap or a newer status", as
     t,
     {},
     {
-      record_toggle: () => false,
+      record_start: () => false,
       get_status: () =>
         new Promise((resolve) => {
           finish = resolve;
@@ -550,6 +551,142 @@ test("initial request failure offers a working retry and sticky backend errors",
   await retry.onClick();
   assert.equal(h.session.snapshot().error, "Cannot start Voxtype");
   assert.equal(h.session.snapshot().status, "stopped");
+});
+
+test("a Stop click after the backend's automatic stop never starts another recording", async (t) => {
+  const calls = [];
+  const h = host(
+    t,
+    {},
+    {
+      record_start: () => calls.push("start"),
+      record_stop: () => {
+        calls.push("stop");
+        return false;
+      },
+      record_toggle: () => calls.push("toggle"),
+    },
+  );
+  await tick();
+  h.emit("status", "recording");
+  const stop = controls(h.panel()).find((p) => p.children === "Stop and transcribe");
+  // The backend has reached its time limit. Its idle notification is late.
+  h.snapshot.status = "idle";
+  await stop.onClick();
+  assert.deepEqual(calls, ["stop"]);
+  assert.equal(h.session.snapshot().status, "idle");
+  // React may also dispatch a click captured before a rerender.
+  await stop.onClick();
+  assert.deepEqual(calls, ["stop"]);
+});
+
+test("a grip press uses the observed recording intent and catches up on missed acknowledgements", async (t) => {
+  const calls = [];
+  const h = host(
+    t,
+    {},
+    {
+      record_start: () => {
+        calls.push("start");
+        h.snapshot.status = "recording";
+        return true;
+      },
+      record_stop: () => {
+        calls.push("stop");
+        return false;
+      },
+    },
+  );
+  await tick();
+  h.press(45);
+  h.release(45);
+  await tick();
+  assert.equal(h.session.snapshot().status, "recording");
+  h.snapshot.status = "idle";
+  h.press(45);
+  await tick();
+  assert.deepEqual(calls, ["start", "stop"]);
+  assert.equal(h.session.snapshot().status, "idle");
+});
+
+test("a missed idle event is reconciled on panel reopen", async (t) => {
+  const h = host(t);
+  await tick();
+  h.emit("status", "transcribing");
+  h.snapshot.status = "idle";
+  const close = h.session.subscribe(() => {});
+  await tick();
+  assert.equal(h.session.snapshot().status, "idle");
+  close();
+  h.press(45);
+  await tick();
+  assert.equal(h.toggles, 1);
+});
+
+test("background checks recover missed transitions and stop when idle or disposed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let requests = 0;
+  const h = host(t);
+  await tick();
+  const call = h.call.bind(h);
+  h.call = (name, ...args) => {
+    if (name === "get_snapshot") requests++;
+    return call(name, ...args);
+  };
+  for (const status of ["starting", "recording", "transcribing"]) {
+    h.emit("status", status);
+    t.mock.timers.tick(10000);
+    await tick();
+    assert.equal(h.session.snapshot().status, "idle");
+  }
+  t.mock.timers.tick(60000);
+  assert.equal(requests, 3);
+  h.emit("status", "starting");
+  h.plugin.onDismount();
+  t.mock.timers.tick(60000);
+  assert.equal(requests, 3);
+});
+
+test("a late panel refresh cannot roll back a new binding or recording event", async (t) => {
+  const h = host(t);
+  await tick();
+  let finish;
+  const call = h.call.bind(h);
+  const old = structuredClone(h.snapshot);
+  h.call = (name, ...args) =>
+    name === "get_snapshot"
+      ? new Promise((resolve) => {
+          finish = () => resolve(old);
+        })
+      : call(name, ...args);
+  const close = h.session.subscribe(() => {});
+  await h.session.save({ controller_primary: 44 });
+  h.emit("status", "recording");
+  finish();
+  await tick();
+  assert.equal(h.session.snapshot().settings.controller_primary, 44);
+  assert.equal(h.session.snapshot().status, "recording");
+  close();
+});
+
+test("a Decky error with no message still displays a usable Retry button", async (t) => {
+  let calls = 0;
+  const h = host(
+    t,
+    {},
+    {
+      get_snapshot: async () => {
+        if (++calls === 1) throw new Error("");
+        return structuredClone(h.snapshot);
+      },
+    },
+  );
+  await tick();
+  const retry = controls(h.panel()).find((p) => p.children === "Retry");
+  assert.ok(retry?.description.trim());
+  await retry.onClick();
+  assert.equal(h.session.snapshot().status, "idle");
+  assert.equal(h.session.snapshot().error, "");
 });
 
 test("a dismounted plugin cannot issue further commands through its old controller callback", async (t) => {

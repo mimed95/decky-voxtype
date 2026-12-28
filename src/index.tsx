@@ -36,12 +36,16 @@ function Content({ session }: { session: Session }) {
     return (
       <PanelSection title="Voxtype">
         <PanelSectionRow>
-          {error ? (
-            <ButtonItem layout="below" description={error} onClick={session.load} disabled={busy}>
+          {busy ? (
+            "Loading…"
+          ) : (
+            <ButtonItem
+              layout="below"
+              description={error || "Could not load Voxtype."}
+              onClick={session.load}
+            >
               Retry
             </ButtonItem>
-          ) : (
-            "Loading…"
           )}
         </PanelSectionRow>
       </PanelSection>
@@ -120,7 +124,7 @@ function Content({ session }: { session: Session }) {
                   ? `${closeFirst}Press ${key} once to start and again to finish. Paste the copied text in any field.`
                   : "Steam Input is unavailable. Use this button to start and finish."
               }
-              onClick={session.record}
+              onClick={() => session.record(status)}
               disabled={recordingCommand || status === "starting" || status === "transcribing"}
             >
               {status === "idle"
