@@ -4,6 +4,8 @@ import os
 import shutil
 import signal
 import tempfile
+import time
+import uuid
 from contextlib import aclosing
 from pathlib import Path
 
@@ -11,6 +13,8 @@ import voxtype_config as config
 from voxtype_runtime import daemon_env, host_env, spawn, states, terminate
 
 import decky
+
+TRANSCRIPT_TTL = 120
 
 
 def executable(path: Path) -> bool:
@@ -40,6 +44,9 @@ class Plugin:
         self._gpu_paused = False
         self._closing = False
         self._last_error = ""
+        self._transcript_ref: dict | None = None
+        self._transcript_text = ""
+        self._transcript_timer: asyncio.TimerHandle | None = None
 
     async def get_status(self) -> dict:
         proc = self.daemon_proc
@@ -69,7 +76,34 @@ class Plugin:
             "deps": await self.check_dependencies(),
             "status": (await self.get_status())["status"],
             "error": self._last_error,
+            "pending_transcript": self._pending_transcript(),
         }
+
+    def _clear_transcript(self) -> None:
+        if self._transcript_timer:
+            self._transcript_timer.cancel()
+            self._transcript_timer = None
+        self._transcript_ref = None
+        self._transcript_text = ""
+
+    def _pending_transcript(self) -> dict | None:
+        # A suspended Deck can wake before the event loop's timer runs.
+        ref = self._transcript_ref
+        if ref and ref["expires_at"] <= time.time() * 1000:
+            self._clear_transcript()
+            return None
+        return ref
+
+    async def get_transcript(self, result_id: str) -> str | None:
+        ref = self._pending_transcript()
+        return self._transcript_text if ref and ref["id"] == result_id else None
+
+    async def acknowledge_transcript(self, result_id: str) -> bool:
+        ref = self._pending_transcript()
+        if not ref or ref["id"] != result_id:
+            return False
+        self._clear_transcript()
+        return True
 
     async def set_settings(self, settings: dict) -> dict:
         async with self._lock:
@@ -236,11 +270,14 @@ class Plugin:
                         self.current_status = state
                         if self._pending:
                             self._pending.set()
-                        await emit("voxtype_status", state)
                         # Very short transcriptions may skip an observable
                         # 'transcribing' state. Silence produces no output file.
                         if state == "idle" and previous in ("recording", "transcribing"):
                             await self._finish_recording(runtime)
+                        else:
+                            if state == "recording":
+                                self._clear_transcript()
+                            await emit("voxtype_status", state)
                     state = await anext(stream)
         except asyncio.TimeoutError:
             await self._failed(proc, "Voxtype timed out during startup.")
@@ -262,16 +299,34 @@ class Plugin:
                 runtime / "voxtype/last-transcript",
             ):
                 path.unlink(missing_ok=True)
+        # Decky logs dropped events with all their arguments. Publish only a
+        # reference and make it recoverable before announcing the idle state.
+        self._clear_transcript()
+        error = ""
+        if outcome == "no_input":
+            error = "No microphone input. Check the selected input and mute switch."
+        elif outcome in ("error", "output_failed") or (outcome == "ok" and not text):
+            error = "Transcription failed. Check the model, GPU setting and Voxtype log."
+        elif (
+            text
+            and outcome not in ("empty", "no_speech", "too_short", "cancelled")
+            and not self._closing
+        ):
+            self._transcript_ref = {
+                "id": uuid.uuid4().hex,
+                "expires_at": int((time.time() + TRANSCRIPT_TTL) * 1000),
+            }
+            self._transcript_text = text
+            self._transcript_timer = asyncio.get_running_loop().call_later(
+                TRANSCRIPT_TTL, self._clear_transcript
+            )
+        await emit("voxtype_status", "idle")
         if self.settings["gpu_enabled"] and text:
             await self._report_acceleration(runtime)
-        if outcome == "no_input":
-            await self._error("No microphone input. Check the selected input and mute switch.")
-        elif outcome in ("error", "output_failed") or (outcome == "ok" and not text):
-            await self._error("Transcription failed. Check the model, GPU setting and Voxtype log.")
-        elif outcome in ("empty", "no_speech", "too_short", "cancelled"):
-            await emit("voxtype_transcription_complete", "")
+        if error:
+            await self._error(error)
         else:
-            await emit("voxtype_transcription_complete", text)
+            await emit("voxtype_transcript_ready", self._pending_transcript())
 
     async def _report_acceleration(self, runtime: Path) -> None:
         # The native engine can fall back to the CPU when Vulkan is unavailable.
@@ -312,6 +367,8 @@ class Plugin:
                 proc.send_signal(signal.SIGUSR1 if start else signal.SIGUSR2)
             except ProcessLookupError:
                 return False
+            if start:
+                self._clear_transcript()
             self._last_error = ""
             self._pending = changed = asyncio.Event()
         try:
@@ -429,6 +486,7 @@ class Plugin:
 
     async def _unload(self) -> None:
         self._closing = True
+        self._clear_transcript()
         await self.cancel_download()
         await self.stop_daemon()
 

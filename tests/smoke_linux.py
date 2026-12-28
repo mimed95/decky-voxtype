@@ -115,21 +115,26 @@ async def smoke(home: Path, args: argparse.Namespace) -> None:
         assert await expect("voxtype_status") == "starting"
         assert await expect("voxtype_status") == "idle"
         for speech in (True, False):
-            assert await plugin.record_toggle()
+            assert await plugin.record_start()
             assert await expect("voxtype_status") == "recording"
             ready.set()
             await asyncio.sleep(len(pcm) / 32000 + 0.8 if speech else 0.6)
-            assert await plugin.record_toggle()
+            assert await plugin.record_stop()
             status = await expect("voxtype_status")
             if status == "transcribing":
                 status = await expect("voxtype_status")
             assert status == "idle"
-            text = await expect("voxtype_transcription_complete")
+            ref = await expect("voxtype_transcript_ready")
+            assert ref == (await plugin.get_snapshot())["pending_transcript"]
             if speech:
+                assert set(ref) == {"id", "expires_at"}
+                text = await plugin.get_transcript(ref["id"])
                 print("Synthetic speech produced", repr(text), flush=True)
                 assert any(word in text.lower() for word in ("bicycle", "garden", "gate", "blue"))
+                assert await plugin.acknowledge_transcript(ref["id"])
+                assert await plugin.get_transcript(ref["id"]) is None
             else:
-                assert not text, "Silence reused an earlier result"
+                assert ref is None, "Silence reused an earlier result"
             for filename in ("transcription.txt", "last-transcript"):
                 assert not list(home.rglob(filename))
     except BaseException:

@@ -135,10 +135,19 @@ function Content({ session }: { session: Session }) {
             </ButtonItem>
           </PanelSectionRow>
         )}
-        {panel.copyFailed && (
+        {panel.copyState && (
           <PanelSectionRow>
-            <ButtonItem layout="below" onClick={session.retryCopy}>
-              Retry copy
+            <ButtonItem
+              layout="below"
+              onClick={session.retryCopy}
+              disabled={panel.copyState === "copying"}
+              description="Available for up to two minutes or until you start recording again."
+            >
+              {panel.copyState === "copying"
+                ? "Copying…"
+                : panel.copyState === "failed"
+                  ? "Retry copy"
+                  : "Copy last dictation"}
             </ButtonItem>
           </PanelSectionRow>
         )}

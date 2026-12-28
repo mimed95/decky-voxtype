@@ -60,11 +60,15 @@ function host(t, settings = {}, overrides = {}) {
     },
     status: "idle",
     error: "",
+    pending_transcript: null,
   };
   const ctx = (currentHost = {
     events: new Map(),
     toasts: [],
     toggles: 0,
+    counter: 0,
+    fetches: [],
+    acknowledgements: [],
     snapshot,
     async call(name, ...args) {
       if (overrides[name]) return overrides[name](...args);
@@ -76,6 +80,14 @@ function host(t, settings = {}, overrides = {}) {
           return structuredClone(snapshot);
         case "get_status":
           return { status: snapshot.status };
+        case "get_transcript":
+          this.fetches.push(args[0]);
+          return snapshot.pending_transcript?.id === args[0] ? this.text : null;
+        case "acknowledge_transcript":
+          this.acknowledgements.push(args[0]);
+          if (snapshot.pending_transcript?.id !== args[0]) return false;
+          snapshot.pending_transcript = null;
+          return true;
         case "record_start":
         case "record_stop":
           this.toggles++;
@@ -86,6 +98,13 @@ function host(t, settings = {}, overrides = {}) {
     },
     emit(name, value) {
       this.events.get("voxtype_" + name)(value);
+    },
+    finish(text, live = true) {
+      this.text = text;
+      const ref = text ? { id: "result-" + ++this.counter, expires_at: Date.now() + 120000 } : null;
+      snapshot.pending_transcript = ref;
+      if (live) this.emit("transcript_ready", ref);
+      return ref;
     },
     panel() {
       return this.plugin.content.type(this.plugin.content.props);
@@ -327,13 +346,15 @@ test("controller RPCs serialize and recover from rejections", async (t) => {
   assert.ok(h.toasts.includes("disconnected"));
 });
 
-test("clipboard preserves multiline text and focus, with a manual retry on denial", async (t) => {
-  const h = host(t);
-  await tick();
-  let selected,
-    copied,
-    removed = 0,
-    allow = false;
+function clipboard(t, allow = true) {
+  const result = { writes: [], removed: 0, allow };
+  for (const key of ["HTMLElement", "document", "navigator"]) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+  }
   globalThis.HTMLElement = class {
     isConnected = true;
     style = {};
@@ -341,16 +362,16 @@ test("clipboard preserves multiline text and focus, with a manual retry on denia
       document.activeElement = this;
     }
     select() {
-      selected = this.value;
+      result.selected = this.value;
     }
     remove() {
-      removed++;
+      result.removed++;
     }
   };
-  const field = new HTMLElement();
+  result.field = new HTMLElement();
   globalThis.document = {
     body: { appendChild() {} },
-    activeElement: field,
+    activeElement: result.field,
     createElement(tag) {
       assert.equal(tag, "textarea");
       return new HTMLElement();
@@ -364,28 +385,136 @@ test("clipboard preserves multiline text and focus, with a manual retry on denia
     value: {
       clipboard: {
         async writeText(text) {
-          if (!allow) throw new Error("denied");
-          copied = text;
+          if (!result.allow) throw new Error("denied");
+          result.writes.push(text);
         },
       },
     },
   });
-  const text = "hello\nworld!";
-  h.emit("transcription_complete", text);
+  return result;
+}
+
+test("clipboard preserves multiline text and focus, with a manual retry on denial", async (t) => {
+  const h = host(t);
+  const clip = clipboard(t, false);
   await tick();
-  assert.equal(selected, text);
-  assert.equal(document.activeElement, field);
-  assert.equal(removed, 1);
-  assert.equal(h.session.snapshot().copyFailed, true);
-  allow = true;
-  h.session.retryCopy();
+  const text = "hello\nMünchen 🦋";
+  const ref = h.finish(text);
   await tick();
-  assert.equal(copied, text);
-  assert.equal(h.session.snapshot().copyFailed, false);
-  h.emit("transcription_complete", "");
+  assert.equal(clip.selected, text);
+  assert.equal(document.activeElement, clip.field);
+  assert.equal(clip.removed, 1);
+  assert.equal(h.session.snapshot().copyState, "failed");
+  assert.deepEqual(h.acknowledgements, []);
+  clip.allow = true;
+  await controls(h.panel())
+    .find((p) => p.children === "Retry copy")
+    .onClick();
   await tick();
-  assert.equal(copied, text);
-  assert.equal(removed, 2);
+  assert.deepEqual(clip.writes, [text]);
+  assert.equal(h.session.snapshot().copyState, null);
+  assert.deepEqual(h.acknowledgements, [ref.id]);
+  h.finish("");
+  await tick();
+  assert.deepEqual(clip.writes, [text]);
+  assert.equal(clip.removed, 2);
+});
+
+test("a missed transcript is offered on reopen without overwriting a newer clipboard", async (t) => {
+  const h = host(t);
+  const clip = clipboard(t);
+  await tick();
+  const ref = h.finish("disconnected", false);
+  const close = h.session.subscribe(() => {});
+  await tick();
+  assert.deepEqual(h.fetches, []);
+  assert.deepEqual(clip.writes, []);
+  assert.ok(!JSON.stringify(h.session.snapshot()).includes("disconnected"));
+  const button = controls(h.panel()).find((p) => p.children === "Copy last dictation");
+  await Promise.all([button.onClick(), button.onClick()]);
+  assert.deepEqual(clip.writes, ["disconnected"]);
+  assert.deepEqual(h.fetches, [ref.id]);
+  assert.deepEqual(h.acknowledgements, [ref.id]);
+  assert.equal(h.session.snapshot().copyState, null);
+  close();
+});
+
+test("duplicate events and a lost acknowledgement cannot repeat a clipboard write", async (t) => {
+  const h = host(
+    t,
+    {},
+    {
+      acknowledge_transcript: async () => {
+        throw new Error("offline");
+      },
+    },
+  );
+  const clip = clipboard(t);
+  await tick();
+  const ref = h.finish("only once");
+  h.emit("transcript_ready", ref);
+  await tick();
+  h.emit("transcript_ready", ref);
+  const close = h.session.subscribe(() => {});
+  await tick();
+  close();
+  assert.deepEqual(h.fetches, [ref.id]);
+  assert.deepEqual(clip.writes, ["only once"]);
+  assert.equal(h.session.snapshot().copyState, null);
+});
+
+test("a transcript fetch replayed after disconnection needs a fresh click", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
+  const h = host(t);
+  const clip = clipboard(t);
+  await tick();
+  h.finish("late");
+  t.mock.timers.tick(5000);
+  await tick();
+  assert.deepEqual(clip.writes, []);
+  assert.equal(h.session.snapshot().copyState, "available");
+  await h.session.retryCopy();
+  assert.deepEqual(clip.writes, ["late"]);
+});
+
+test("a transcript fetch cannot outlive a new recording, expiry or unload", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
+  const h = host(t);
+  const clip = clipboard(t);
+  await tick();
+  h.finish("old");
+  h.emit("status", "recording");
+  await tick();
+  h.emit("status", "idle");
+  h.finish("expired");
+  t.mock.timers.tick(121000);
+  await tick();
+  assert.equal(h.session.snapshot().copyState, null);
+  h.finish("unloaded");
+  h.plugin.onDismount();
+  await tick();
+  assert.deepEqual(clip.writes, []);
+  assert.deepEqual(h.acknowledgements, []);
+});
+
+test("a fetch failure stays retryable without displaying the exception text", async (t) => {
+  const h = host(
+    t,
+    {},
+    {
+      get_transcript: async () => {
+        throw new Error("sensitive exception");
+      },
+    },
+  );
+  const clip = clipboard(t);
+  await tick();
+  h.finish("sensitive");
+  await tick();
+  assert.equal(h.session.snapshot().copyState, "failed");
+  assert.deepEqual(clip.writes, []);
+  assert.deepEqual(h.acknowledgements, []);
+  assert.doesNotMatch(JSON.stringify(h.toasts), /sensitive/);
 });
 
 test("face buttons navigate the visible panel and record after it closes", async (t) => {
@@ -701,7 +830,7 @@ test("a dismounted plugin cannot issue further commands through its old controll
 test("a delayed transcript from a previous plugin instance cannot touch the clipboard", async (t) => {
   const h = host(t);
   await tick();
-  const deliver = h.events.get("voxtype_transcription_complete");
+  const deliver = h.events.get("voxtype_transcript_ready");
   const previous = globalThis.document;
   let attempts = 0;
   globalThis.document = {
@@ -712,9 +841,10 @@ test("a delayed transcript from a previous plugin instance cannot touch the clip
   };
   t.after(() => (globalThis.document = previous));
   h.plugin.onDismount();
-  deliver("late transcript");
+  deliver({ id: "old", expires_at: Date.now() + 120000 });
   await tick();
   assert.equal(attempts, 0);
+  assert.deepEqual(h.fetches, []);
   assert.deepEqual(h.toasts, []);
 });
 

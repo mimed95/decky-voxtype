@@ -229,18 +229,73 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.plugin.record_stop())
         await self.until(lambda: self.plugin.current_status == "idle")
         self.assertIn(("voxtype_status", "transcribing"), self.events)
-        self.assertIn(("voxtype_transcription_complete", "hello\nworld!"), self.events)
+        ref = (await self.plugin.get_snapshot())["pending_transcript"]
+        self.assertIn(("voxtype_transcript_ready", ref), self.events)
+        self.assertEqual(await self.plugin.get_transcript(ref["id"]), "hello\nworld!")
+        self.assertNotIn("hello", repr(self.events))
         self.assertFalse((runtime / "transcription.txt").exists())
         self.assertFalse((runtime / "voxtype/last-transcript").exists())
         (runtime / "fast").touch()
         (runtime / "silent").touch()
         self.assertTrue(await self.plugin.record_start())
+        self.assertIsNone(await self.plugin.get_transcript(ref["id"]))
         self.assertTrue(await self.plugin.record_stop())
         await self.until(lambda: self.plugin.current_status == "idle")
-        self.assertEqual(self.events[-1], ("voxtype_transcription_complete", ""))
-        self.assertEqual(self.events.count(("voxtype_transcription_complete", "hello\nworld!")), 1)
+        self.assertEqual(self.events[-1], ("voxtype_transcript_ready", None))
+        self.assertIsNone((await self.plugin.get_snapshot())["pending_transcript"])
         await self.plugin.stop_daemon()
         self.assertFalse(runtime.exists())
+
+    async def finish(self, text):
+        runtime = self.root / "runtime"
+        (runtime / "voxtype").mkdir(parents=True, exist_ok=True)
+        (runtime / "transcription.txt").write_text(text)
+        await self.plugin._finish_recording(runtime)
+        self.assertFalse((runtime / "transcription.txt").exists())
+        return (await self.plugin.get_snapshot())["pending_transcript"]
+
+    async def test_disconnect_keeps_text_out_of_events_and_allows_recovery(self):
+        text = "Private phrase — München 🦋"
+
+        # Decky logs the full event when there is no connected socket.
+        async def drop(*args):
+            decky.logger.warning("Dropping %r", args)
+
+        with patch.object(decky, "emit", drop), self.assertLogs(decky.logger) as logs:
+            ref = await self.finish(text)
+        self.assertEqual(set(ref), {"id", "expires_at"})
+        self.assertIn(ref["id"], repr(logs.output))
+        self.assertNotIn(text, repr(logs.output))
+        self.assertNotIn(text, repr(await self.plugin.get_snapshot()))
+        self.assertIsNone(await self.plugin.get_transcript("wrong-id"))
+        self.assertEqual(await self.plugin.get_transcript(ref["id"]), text)
+        self.assertEqual(await self.plugin.get_transcript(ref["id"]), text)
+        self.assertTrue(await self.plugin.acknowledge_transcript(ref["id"]))
+        self.assertIsNone(await self.plugin.get_transcript(ref["id"]))
+        self.assertFalse(await self.plugin.acknowledge_transcript(ref["id"]))
+        self.assertIsNone((await self.plugin.get_snapshot())["pending_transcript"])
+
+    async def test_stale_acknowledgement_cannot_discard_new_result(self):
+        first = await self.finish("first")
+        second = await self.finish("second")
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertIsNone(await self.plugin.get_transcript(first["id"]))
+        self.assertFalse(await self.plugin.acknowledge_transcript(first["id"]))
+        self.assertEqual(await self.plugin.get_transcript(second["id"]), "second")
+        await self.plugin._unload()
+        self.assertIsNone(await self.plugin.get_transcript(second["id"]))
+        self.assertIsNone(self.plugin._transcript_timer)
+
+    async def test_transcript_expires_without_a_client_and_after_suspend(self):
+        with patch("main.TRANSCRIPT_TTL", 0.1):
+            ref = await self.finish("expire after timeout")
+        await self.until(lambda: self.plugin._transcript_text == "")
+        self.assertIsNone(await self.plugin.get_transcript(ref["id"]))
+        ref = await self.finish("expire after suspend")
+        with patch("main.time.time", return_value=ref["expires_at"] / 1000 + 1):
+            self.assertIsNone(await self.plugin.get_transcript(ref["id"]))
+        self.assertIsNone((await self.plugin.get_snapshot())["pending_transcript"])
+        self.assertEqual(self.plugin._transcript_text, "")
 
     async def test_changing_model_restarts_only_if_available(self):
         proc = await self.start()
@@ -444,7 +499,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.events[-1][0], "voxtype_error")
             self.assertFalse((runtime / "voxtype/outcome.json").exists())
             self.assertFalse((runtime / "transcription.txt.done").exists())
-        self.assertFalse(any(name == "voxtype_transcription_complete" for name, *_ in self.events))
+        self.assertFalse(any(name == "voxtype_transcript_ready" for name, *_ in self.events))
+        self.assertIsNone((await self.plugin.get_snapshot())["pending_transcript"])
 
     async def test_lack_of_disk_space_preserves_install(self):
         with (

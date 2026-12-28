@@ -1,6 +1,6 @@
 import { addEventListener, callable, removeEventListener, toaster } from "@decky/api";
-import { copyText } from "./clipboard";
 import { Binding, Shortcut, shortcutLabel, usesNavigationButton } from "./shortcuts";
+import { CopyState, TranscriptRef, Transcripts } from "./transcripts";
 
 export type Status = "stopped" | "starting" | "idle" | "recording" | "transcribing";
 
@@ -23,6 +23,7 @@ interface Snapshot {
   settings: Settings;
   deps: Dependencies;
   error: string;
+  pending_transcript: TranscriptRef | null;
 }
 
 interface PanelState {
@@ -32,7 +33,7 @@ interface PanelState {
   busy: boolean;
   recordingCommand: boolean;
   error: string;
-  copyFailed: boolean;
+  copyState: CopyState;
   controllerAvailable: boolean;
 }
 
@@ -55,7 +56,7 @@ export class Session {
     busy: false,
     recordingCommand: false,
     error: "",
-    copyFailed: false,
+    copyState: null,
     controllerAvailable: true,
   };
   private listeners = new Set<() => void>();
@@ -67,8 +68,10 @@ export class Session {
   private downloadVersion = 0;
   private dependencyEvents: Partial<Dependencies> = {};
   private disposed = false;
-  private retryText = "";
-  private copyVersion = 0;
+  private transcripts = new Transcripts(
+    (copyState) => this.update({ copyState }),
+    (message) => this.notify(message),
+  );
 
   snapshot = () => this.state;
   subscribe = (listener: () => void) => {
@@ -119,11 +122,12 @@ export class Session {
     }
     this.checking = true;
     try {
-      const data = await getSnapshot();
+      const { pending_transcript, ...data } = await getSnapshot();
       // An event or optimistic edit that arrived in the meantime takes precedence.
       if (this.disposed || this.state !== before) return;
       if (data.status !== before.status) this.receiveStatus(data.status);
       this.update(data);
+      this.transcripts.receive(pending_transcript);
     } catch (error) {
       if (this.state === before && this.listeners.size && !before.error) this.fail(error);
     } finally {
@@ -166,9 +170,8 @@ export class Session {
     this.statusVersion++;
     if (this.state.status === status) return;
     if (status === "recording") {
-      this.copyVersion++;
-      this.retryText = "";
-      this.update({ status, copyFailed: false, error: "" });
+      this.transcripts.clear();
+      this.update({ status, error: "" });
       const key = this.state.settings && shortcutLabel(this.state.settings);
       this.notify(key ? `Listening. Press ${key} again to finish.` : "Listening. Press again to finish.");
     } else {
@@ -189,9 +192,8 @@ export class Session {
       }
       this.notify(`${model} is ready. Enable Voxtype to record.`);
     });
-    this.listen<string>("voxtype_transcription_complete", (text) => {
-      if (!text) this.notify("No text received. Clipboard unchanged.");
-      else void this.copy(text);
+    this.listen<TranscriptRef | null>("voxtype_transcript_ready", (ref) => {
+      this.transcripts.receive(ref, true);
     });
 
     try {
@@ -218,7 +220,7 @@ export class Session {
   dispose = () => {
     this.disposed = true;
     clearTimeout(this.checkTimer);
-    this.retryText = "";
+    this.transcripts.clear();
     this.listeners.clear();
     for (const unsubscribe of this.cleanup) {
       try {
@@ -236,16 +238,19 @@ export class Session {
     if (this.disposed || this.state.busy) return;
     const previous = this.state.settings;
     const version = this.statusVersion;
+    const revision = this.transcripts.revision;
     this.dependencyEvents = {};
     this.update({ settings: optimistic ?? previous, busy: true, error: "" });
     try {
-      const data = await request();
+      const { pending_transcript, ...data } = await request();
+      if (this.disposed) return;
       this.update({
         ...data,
         status: version === this.statusVersion ? data.status : this.state.status,
         deps: { ...data.deps, ...this.dependencyEvents },
         error: this.state.error || data.error,
       });
+      if (this.transcripts.revision === revision) this.transcripts.receive(pending_transcript);
     } catch (error) {
       if (optimistic) this.update({ settings: previous });
       this.fail(error);
@@ -317,16 +322,5 @@ export class Session {
       return getSnapshot();
     });
 
-  private async copy(text: string) {
-    const version = ++this.copyVersion;
-    const ok = await copyText(text).catch(() => false);
-    if (this.disposed || version !== this.copyVersion) return;
-    this.retryText = ok ? "" : text;
-    this.update({ copyFailed: !ok });
-    this.notify(ok ? "Copied to clipboard. Paste in a text field." : "Copy failed. Open Voxtype to retry.");
-  }
-
-  retryCopy = () => {
-    if (this.retryText) void this.copy(this.retryText);
-  };
+  retryCopy = () => this.transcripts.copy();
 }
