@@ -1,331 +1,345 @@
-import os
-import json
 import asyncio
-import ctypes
+import json
+import os
+import shutil
 import signal
+import tempfile
+import time
+import uuid
+from contextlib import aclosing
+from pathlib import Path
+
+import voxtype_config as config
+from voxtype_runtime import daemon_env, host_env, spawn, states, terminate
 
 import decky
 
-# --- Paths --------------------------------------------------------------
-
-VOXTYPE_BIN_CPU = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "voxtype")
-VOXTYPE_BIN_VULKAN = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "voxtype-vulkan")
-VOXTYPE_CONFIG_DIR = os.path.join(decky.DECKY_USER_HOME, ".config", "voxtype")
-VOXTYPE_CONFIG_PATH = os.path.join(VOXTYPE_CONFIG_DIR, "config.toml")
-SETTINGS_PATH = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
-TRANSCRIPTION_FILE = f"/run/user/{os.getuid()}/voxtype/last_transcription.txt"
-# Daemon stdout+stderr goes here so unread pipe buffers can't wedge the
-# daemon, and crash diagnostics survive for post-mortem. Truncated on each
-# daemon start — we only care about the most recent run.
-DAEMON_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "voxtype-daemon.log")
-
-DEFAULT_SETTINGS = {
-    "auto_start": True,
-    "model": "base.en",
-    "language": "en",
-    "gpu_enabled": False,
-    # Steam Deck controller binding — handled in the plugin frontend.
-    # -1 for controller_secondary means single-button mode.
-    # Button values are ControllerInputGamepadButton enum indexes.
-    "controller_primary": 33,       # R4 (right back grip)
-    "controller_secondary": -1,     # none
-}
+TRANSCRIPT_TTL = 120
 
 
-# --- Helpers ------------------------------------------------------------
-
-# PR_SET_PDEATHSIG: the kernel sends SIGKILL to the child when main.py
-# dies for any reason. Prevents voxtype subprocesses from surviving our
-# backend being SIGKILL'd and leaving orphans holding voxtype's port.
-_PR_SET_PDEATHSIG = 1
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+def executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
 
 
-def _die_with_parent() -> None:
-    _libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
-
-
-def _voxtype_env() -> dict:
-    """Environment for voxtype subprocesses.
-
-    Plugin_loader strips XDG_RUNTIME_DIR when dropping privileges from root
-    to the deck user, so voxtype's `state_file = "auto"` can't resolve to
-    /run/user/<uid>/voxtype/. That breaks daemon↔CLI IPC — `voxtype record
-    toggle` reports "daemon not running" even when it is. Re-inject.
-    """
-    env = os.environ.copy()
-    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    return env
-
-
-def _host_env() -> dict:
-    """Env for subprocesses that must resolve against SteamOS system libs.
-
-    Decky's plugin_loader is a PyInstaller bundle; it prepends its own
-    /tmp/_MEIxxxxx to LD_LIBRARY_PATH so the bundled Python interpreter
-    finds its .so files. That env var leaks to every child process. When
-    `voxtype setup --download` shells out to curl, curl picks up the
-    bundled older libssl.so.3 and fails to find OPENSSL_3.2+ symbols that
-    /usr/lib/libcurl.so.4 was linked against. Restore LD_LIBRARY_PATH_ORIG
-    (PyInstaller's saved pre-injection value) so system binaries resolve
-    against /usr/lib.
-    """
-    env = _voxtype_env()
-    orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
-    if orig is not None:
-        env["LD_LIBRARY_PATH"] = orig
-    else:
-        env.pop("LD_LIBRARY_PATH", None)
-    return env
-
-
-def _read_settings() -> dict:
-    """Return saved settings merged over defaults, filtered to known keys.
-
-    Filtering drops stale fields from older plugin versions (e.g.
-    `output_mode` / `hotkey` pre-cleanup) so the frontend never sees them.
-    """
+async def emit(event: str, *args) -> None:
     try:
-        with open(SETTINGS_PATH, "r") as f:
-            stored = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        stored = {}
-    merged = {**DEFAULT_SETTINGS, **stored}
-    return {k: merged[k] for k in DEFAULT_SETTINGS}
-
-
-def _voxtype_bin(settings: dict | None = None) -> str:
-    """Return CPU or Vulkan binary path based on gpu_enabled.
-
-    Falls back to CPU if the Vulkan binary is missing (e.g. a partial
-    install without the optional remote_binary).
-    """
-    if settings is None:
-        settings = _read_settings()
-    if settings.get("gpu_enabled") and os.path.isfile(VOXTYPE_BIN_VULKAN):
-        return VOXTYPE_BIN_VULKAN
-    return VOXTYPE_BIN_CPU
-
-
-def _write_settings(settings: dict) -> None:
-    os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
-    with open(SETTINGS_PATH, "w") as f:
-        json.dump(settings, f, indent=2)
-
-
-def _write_voxtype_config(settings: dict) -> None:
-    """Generate voxtype config.toml from plugin settings.
-
-    Voxtype always writes transcriptions to a file; the plugin reads the
-    file and hands the text to the frontend, which writes to the system
-    clipboard via the Web Clipboard API. This sidesteps the fact that
-    SteamOS has none of voxtype's daemon-side output drivers installed
-    (wtype, ydotool, wl-copy).
-    """
-    os.makedirs(VOXTYPE_CONFIG_DIR, exist_ok=True)
-    os.makedirs(os.path.dirname(TRANSCRIPTION_FILE), exist_ok=True)
-
-    # [hotkey] is required by voxtype's config schema even though we launch
-    # the daemon with --no-hotkey (we drive PTT from the plugin frontend).
-    # The key value is inert but must be a valid name.
-    config = f"""[hotkey]
-key = "SCROLLLOCK"
-
-[audio]
-device = "default"
-sample_rate = 16000
-max_duration_secs = 60
-
-[whisper]
-model = "{settings.get('model', 'base.en')}"
-language = "{settings.get('language', 'en')}"
-
-[output]
-mode = "file"
-file_path = "{TRANSCRIPTION_FILE}"
-file_mode = "overwrite"
-
-[integration]
-state_file = "auto"
-"""
-    with open(VOXTYPE_CONFIG_PATH, "w") as f:
-        f.write(config)
+        await decky.emit(event, *args)
+    except Exception:
+        # A disconnected UI must not interrupt process cleanup.
+        decky.logger.exception("Cannot deliver %s", event)
 
 
 class Plugin:
-    daemon_proc: asyncio.subprocess.Process | None = None
-    status_proc: asyncio.subprocess.Process | None = None
-    monitor_task: asyncio.Task | None = None
-    daemon_watch_task: asyncio.Task | None = None
-    daemon_log_fp = None
-    current_status: str = "stopped"
-    _stopping: bool = False
+    def __init__(self):
+        self.settings = config.read_settings()
+        self.daemon_proc: asyncio.subprocess.Process | None = None
+        self.current_status = "stopped"
+        self._lock = asyncio.Lock()
+        self._runtime: tempfile.TemporaryDirectory | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._pending: asyncio.Event | None = None
+        self._download: asyncio.Task | None = None
+        self._progress: int | None = None
+        self._gpu_active: bool | None = None
+        self._gpu_paused = False
+        self._closing = False
+        self._last_error = ""
+        self._transcript_ref: dict | None = None
+        self._transcript_text = ""
+        self._transcript_timer: asyncio.TimerHandle | None = None
 
     async def get_status(self) -> dict:
-        daemon_running = self.daemon_proc is not None and self.daemon_proc.returncode is None
+        proc = self.daemon_proc
+        pid = proc.pid if proc is not None and proc.returncode is None else None
         return {
-            "status": self.current_status,
-            "daemon_running": daemon_running,
-            "daemon_pid": self.daemon_proc.pid if daemon_running else None,
+            "status": self.current_status if pid else "stopped",
+            "daemon_running": pid is not None,
+            "daemon_pid": pid,
         }
 
     async def get_settings(self) -> dict:
-        return _read_settings()
+        return self.settings.copy()
 
-    async def set_settings(self, settings: dict) -> None:
-        current = _read_settings()
-        current.update(settings)
-        _write_settings(current)
-        _write_voxtype_config(current)
-        # Restart daemon if it's running so new config (and possibly a
-        # different binary via gpu_enabled) takes effect.
-        if self.daemon_proc is not None and self.daemon_proc.returncode is None:
-            await self.restart_daemon()
+    async def check_dependencies(self) -> dict:
+        return {
+            "voxtype": executable(config.VOXTYPE_BIN),
+            "gpu_active": self._gpu_active,
+            "gpu_paused": self._gpu_paused,
+            "model_downloaded": config.find_model(self.settings["model"]) is not None,
+            "download_progress": self._progress,
+        }
 
-    async def start_daemon(self) -> bool:
-        self._stopping = False
-        if self.daemon_proc is not None and self.daemon_proc.returncode is None:
-            decky.logger.info("voxtype daemon already running (pid=%d), ignoring start",
-                              self.daemon_proc.pid)
-            await decky.emit("voxtype_status", self.current_status or "idle")
-            return True
-        settings = _read_settings()
-        bin_path = _voxtype_bin(settings)
-        if not os.path.isfile(bin_path):
-            decky.logger.error("voxtype binary not found at %s", bin_path)
-            await decky.emit("voxtype_error", f"voxtype binary not found: {bin_path}")
+    async def get_snapshot(self) -> dict:
+        """Load the whole panel with one round trip, even when it is closed."""
+        return {
+            "settings": await self.get_settings(),
+            "deps": await self.check_dependencies(),
+            "status": (await self.get_status())["status"],
+            "error": self._last_error,
+            "pending_transcript": self._pending_transcript(),
+        }
+
+    def _clear_transcript(self) -> None:
+        if self._transcript_timer:
+            self._transcript_timer.cancel()
+            self._transcript_timer = None
+        self._transcript_ref = None
+        self._transcript_text = ""
+
+    def _pending_transcript(self) -> dict | None:
+        # A suspended Deck can wake before the event loop's timer runs.
+        ref = self._transcript_ref
+        if ref and ref["expires_at"] <= time.time() * 1000:
+            self._clear_transcript()
+            return None
+        return ref
+
+    async def get_transcript(self, result_id: str) -> str | None:
+        ref = self._pending_transcript()
+        return self._transcript_text if ref and ref["id"] == result_id else None
+
+    async def acknowledge_transcript(self, result_id: str) -> bool:
+        ref = self._pending_transcript()
+        if not ref or ref["id"] != result_id:
             return False
-        decky.logger.info("Using voxtype binary: %s", bin_path)
-
-        # Ensure config exists
-        if not os.path.isfile(VOXTYPE_CONFIG_PATH):
-            _write_voxtype_config(settings)
-
-        try:
-            env = _voxtype_env()
-            # Redirect daemon stdout+stderr to a log file. Piping into the
-            # plugin process and never reading would let the OS pipe
-            # buffer fill (~64 KB on Linux) and block the daemon on the
-            # next write — which is exactly what stalled the Vulkan
-            # variant. File redirection also preserves crash diagnostics.
-            os.makedirs(decky.DECKY_PLUGIN_LOG_DIR, exist_ok=True)
-            # Truncate on each start — only the most recent run matters.
-            self.daemon_log_fp = open(DAEMON_LOG_FILE, "wb", buffering=0)
-            self.daemon_log_fp.write(
-                f"===== daemon start: {bin_path} =====\n".encode()
-            )
-
-            self.daemon_proc = await asyncio.create_subprocess_exec(
-                # --no-hotkey is a top-level flag, must come before the
-                # "daemon" subcommand. Disables the daemon's evdev hotkey
-                # listener since we drive PTT from the plugin frontend.
-                bin_path, "--no-hotkey", "daemon",
-                stdout=self.daemon_log_fp,
-                stderr=asyncio.subprocess.STDOUT,
-                preexec_fn=_die_with_parent,
-                env=env,
-            )
-            decky.logger.info("voxtype daemon started (pid=%d)", self.daemon_proc.pid)
-
-            # Status monitor uses the same binary as the daemon.
-            self.status_proc = await asyncio.create_subprocess_exec(
-                bin_path, "status", "--follow", "--format", "json",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                preexec_fn=_die_with_parent,
-                env=env,
-            )
-
-            self.monitor_task = asyncio.get_event_loop().create_task(self._monitor_status())
-            # Detect daemon crashes directly — don't rely on status_proc EOF.
-            self.daemon_watch_task = asyncio.get_event_loop().create_task(
-                self._watch_daemon_exit()
-            )
-            self.current_status = "idle"
-            await decky.emit("voxtype_status", "idle")
-            return True
-        except Exception as e:
-            decky.logger.error("Failed to start voxtype daemon: %s", e)
-            await decky.emit("voxtype_error", str(e))
-            return False
-
-    async def stop_daemon(self) -> bool:
-        self._stopping = True
-        if self.monitor_task and not self.monitor_task.done():
-            self.monitor_task.cancel()
-            self.monitor_task = None
-        if self.daemon_watch_task and not self.daemon_watch_task.done():
-            self.daemon_watch_task.cancel()
-            self.daemon_watch_task = None
-
-        if self.status_proc and self.status_proc.returncode is None:
-            try:
-                self.status_proc.terminate()
-                await asyncio.wait_for(self.status_proc.wait(), timeout=3)
-            except (asyncio.TimeoutError, ProcessLookupError):
-                try:
-                    self.status_proc.kill()
-                except ProcessLookupError:
-                    pass
-            self.status_proc = None
-
-        if self.daemon_proc and self.daemon_proc.returncode is None:
-            try:
-                self.daemon_proc.terminate()
-                await asyncio.wait_for(self.daemon_proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                try:
-                    self.daemon_proc.kill()
-                    await self.daemon_proc.wait()
-                except ProcessLookupError:
-                    pass
-            except ProcessLookupError:
-                pass
-            decky.logger.info("voxtype daemon stopped")
-
-        self.daemon_proc = None
-        self.current_status = "stopped"
-        if self.daemon_log_fp is not None:
-            try:
-                self.daemon_log_fp.close()
-            except Exception:
-                pass
-            self.daemon_log_fp = None
-        await decky.emit("voxtype_status", "stopped")
+        self._clear_transcript()
         return True
 
-    async def _watch_daemon_exit(self) -> None:
-        """Detect daemon crashes independently of the status-follow stream.
+    async def set_settings(self, settings: dict) -> dict:
+        async with self._lock:
+            updated = config.update_settings(self.settings, settings)
+            if updated == self.settings:
+                return await self.get_snapshot()
+            restart = self.daemon_proc is not None and any(
+                updated[k] != self.settings[k] for k in ("model", "gpu_enabled")
+            )
+            if restart and (self.current_status != "idle" or self._pending):
+                raise ValueError("Finish recording before changing the model or GPU.")
+            if self._download and updated["model"] != self.settings["model"]:
+                raise ValueError("Wait for the current model download to finish.")
+            config.write_settings(updated)
+            if updated["gpu_enabled"] != self.settings["gpu_enabled"]:
+                self._gpu_paused = False
+            self.settings = updated
+            self._last_error = ""
+            if restart:
+                await self._stop()
+                if config.find_model(updated["model"]):
+                    await self._start()
+            return await self.get_snapshot()
 
-        voxtype status --follow reads the state file and keeps emitting
-        events even after the daemon dies, so _monitor_status alone won't
-        notice a crash. This task awaits the daemon process directly.
-        """
-        proc = self.daemon_proc
-        if proc is None:
-            return
-        try:
-            rc = await proc.wait()
-        except asyncio.CancelledError:
-            return
-        if self._stopping:
-            return
-        decky.logger.warning("voxtype daemon exited unexpectedly (code=%s)", rc)
-        await decky.emit(
-            "voxtype_error",
-            f"Daemon exited (code={rc}). See {DAEMON_LOG_FILE} for details.",
-        )
-        # Ensure status_proc / monitor / log fp are torn down and UI
-        # reflects the stopped state.
-        self._stopping = True
-        try:
+    async def _error(self, message: str) -> bool:
+        self._last_error = message
+        decky.logger.error("%s", message)
+        await emit("voxtype_error", message)
+        return False
+
+    async def start_daemon(self) -> bool:
+        async with self._lock:
+            return await self._start()
+
+    async def set_enabled(self, enabled: bool) -> dict:
+        if not isinstance(enabled, bool):
+            raise TypeError("Invalid Voxtype switch value")
+        if enabled:
+            await self.start_daemon()
+        else:
             await self.stop_daemon()
-        finally:
-            self._stopping = False
+        return await self.get_snapshot()
+
+    async def _start(self) -> bool:
+        if self._closing or self._download:
+            return False
+        self._last_error = ""
+        if self.daemon_proc is not None:
+            if self.daemon_proc.returncode is None:
+                return True
+            await self._stop()
+        binary = config.VOXTYPE_BIN
+        if not executable(binary):
+            return await self._error(
+                "Voxtype binary missing or not executable. Reinstall the plugin."
+            )
+        name = self.settings["model"]
+        model = config.find_model(name)
+        if not model:
+            return await self._error(f"Download {name} before enabling Voxtype.")
+        try:
+            self._runtime = tempfile.TemporaryDirectory(
+                dir=host_env()["XDG_RUNTIME_DIR"], prefix="decky-voxtype-"
+            )
+            runtime = Path(self._runtime.name)
+            (runtime / "voxtype").mkdir()
+            cfg = config.write_config(runtime, model, name)
+            config.DAEMON_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with config.DAEMON_LOG.open("wb") as log:
+                proc = await spawn(
+                    str(binary),
+                    "--config",
+                    str(cfg),
+                    "--no-hotkey",
+                    "daemon",
+                    stdout=log,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=daemon_env(runtime, self.settings["gpu_enabled"] and not self._gpu_paused),
+                )
+            self.daemon_proc = proc
+            self.current_status = "starting"
+            self._tasks = [
+                asyncio.create_task(self._monitor(proc, runtime)),
+                asyncio.create_task(self._watch_exit(proc)),
+            ]
+            await emit("voxtype_status", "starting")
+            return True
+        except (Exception, asyncio.CancelledError) as exc:
+            await self._stop()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return await self._error(f"Could not start Voxtype: {exc}")
+
+    async def stop_daemon(self) -> bool:
+        async with self._lock:
+            await self._stop()
+            return True
+
+    async def _stop(self) -> None:
+        proc, self.daemon_proc = self.daemon_proc, None
+        tasks = [t for t in self._tasks if t is not asyncio.current_task()]
+        self._tasks = []
+        for task in tasks:
+            task.cancel()
+        if self._pending:
+            self._pending.set()
+            self._pending = None
+        # A cancelled RPC must still reap the detached child. Hold the lock
+        # until cleanup finishes, so a restart cannot reuse its resources.
+        cleanup = asyncio.create_task(self._finish_stop(proc, tasks))
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
+    async def _finish_stop(self, proc, tasks) -> None:
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if proc:
+            await terminate(proc)
+        self.current_status = "stopped"
+        self._gpu_active = None
+        if self._runtime:
+            try:
+                self._runtime.cleanup()
+            except OSError as exc:
+                decky.logger.warning("Cannot remove Voxtype session files: %s", exc)
+            self._runtime = None
+        await emit("voxtype_status", "stopped")
 
     async def restart_daemon(self) -> bool:
-        await self.stop_daemon()
-        return await self.start_daemon()
+        async with self._lock:
+            await self._stop()
+            return await self._start()
+
+    async def _failed(self, proc, reason: str) -> None:
+        async with self._lock:
+            if self.daemon_proc is proc:
+                await self._stop()
+                await self._error(f"{reason} See {config.DAEMON_LOG}.")
+
+    async def _watch_exit(self, proc) -> None:
+        code = await proc.wait()
+        reason = f"Voxtype exited (code {code})."
+        if self.daemon_proc is proc and self._runtime and self.settings["gpu_enabled"]:
+            # Voxtype leaves these crash markers in our temporary session.
+            # Remember the failure before cleanup, without permanently
+            # changing the user's preference or restarting the microphone.
+            state = Path(self._runtime.name) / "voxtype"
+            if (state / "gpu-inflight").is_file() or (state / "gpu-quarantine.json").is_file():
+                self._gpu_paused = True
+                reason = "Voxtype stopped during GPU use. Enable it again to record on the CPU."
+        await self._failed(proc, reason)
+
+    async def _monitor(self, proc, runtime: Path) -> None:
+        try:
+            async with aclosing(states(runtime / "voxtype/state")) as stream:
+                # Wait until Voxtype has installed its signal handlers.
+                state = await asyncio.wait_for(anext(stream), 60)
+                while self.daemon_proc is proc:
+                    previous = self.current_status
+                    if state != previous:
+                        self.current_status = state
+                        if self._pending:
+                            self._pending.set()
+                        # Very short transcriptions may skip an observable
+                        # 'transcribing' state. Silence produces no output file.
+                        if state == "idle" and previous in ("recording", "transcribing"):
+                            await self._finish_recording(runtime)
+                        else:
+                            if state == "recording":
+                                self._clear_transcript()
+                            await emit("voxtype_status", state)
+                    state = await anext(stream)
+        except asyncio.TimeoutError:
+            await self._failed(proc, "Voxtype timed out during startup.")
+        except Exception as exc:  # noqa: BLE001 - never leave an unmonitored daemon running
+            await self._failed(proc, f"Voxtype status monitor failed: {exc}.")
+
+    async def _finish_recording(self, runtime: Path) -> None:
+        transcript = runtime / "transcription.txt"
+        result = runtime / "voxtype/outcome.json"
+        try:
+            outcome = json.loads(result.read_text()).get("outcome") if result.is_file() else None
+            text = transcript.read_text(encoding="utf-8").strip() if transcript.is_file() else ""
+        finally:
+            # Voxtype also writes the raw transcript for its 'learn' command.
+            for path in (
+                transcript,
+                result,
+                runtime / "transcription.txt.done",
+                runtime / "voxtype/last-transcript",
+            ):
+                path.unlink(missing_ok=True)
+        # Decky logs dropped events with all their arguments. Publish only a
+        # reference and make it recoverable before announcing the idle state.
+        self._clear_transcript()
+        error = ""
+        if outcome == "no_input":
+            error = "No microphone input. Check the selected input and mute switch."
+        elif outcome in ("error", "output_failed") or (outcome == "ok" and not text):
+            error = "Transcription failed. Check the model, GPU setting and Voxtype log."
+        elif (
+            text
+            and outcome not in ("empty", "no_speech", "too_short", "cancelled")
+            and not self._closing
+        ):
+            self._transcript_ref = {
+                "id": uuid.uuid4().hex,
+                "expires_at": int((time.time() + TRANSCRIPT_TTL) * 1000),
+            }
+            self._transcript_text = text
+            self._transcript_timer = asyncio.get_running_loop().call_later(
+                TRANSCRIPT_TTL, self._clear_transcript
+            )
+        await emit("voxtype_status", "idle")
+        if self.settings["gpu_enabled"] and text:
+            await self._report_acceleration(runtime)
+        if error:
+            await self._error(error)
+        else:
+            await emit("voxtype_transcript_ready", self._pending_transcript())
+
+    async def _report_acceleration(self, runtime: Path) -> None:
+        # The native engine can fall back to the CPU when Vulkan is unavailable.
+        try:
+            report = json.loads((runtime / "voxtype/accel.json").read_text())
+        except (OSError, ValueError):
+            return
+        state = report.get("state") if isinstance(report, dict) else None
+        if state in ("gpu", "cpu-only", "cpu-fallback"):
+            active = state == "gpu"
+            if active != self._gpu_active:
+                self._gpu_active = active
+                await emit("voxtype_gpu_active", active)
 
     async def record_start(self) -> bool:
         return await self._record_command("start")
@@ -337,146 +351,151 @@ class Plugin:
         return await self._record_command("toggle")
 
     async def _record_command(self, action: str) -> bool:
-        bin_path = _voxtype_bin()
-        if not os.path.isfile(bin_path):
-            await decky.emit("voxtype_error", "voxtype binary not found")
-            return False
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                bin_path, "record", action,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                env=_voxtype_env(),
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                err = stderr.decode().strip() if stderr else "unknown error"
-                decky.logger.error("voxtype record %s failed: %s", action, err)
-                await decky.emit("voxtype_error", f"Record {action} failed: {err}")
+        async with self._lock:
+            proc = self.daemon_proc
+            state = self.current_status
+            if not proc or proc.returncode is not None or self._pending:
                 return False
-            return True
-        except Exception as e:
-            decky.logger.error("voxtype record %s error: %s", action, e)
-            await decky.emit("voxtype_error", str(e))
-            return False
-
-    async def check_dependencies(self) -> dict:
-        # "voxtype" is present as long as at least the CPU binary is on disk.
-        voxtype_exists = os.path.isfile(VOXTYPE_BIN_CPU)
-        model_downloaded = False
-
-        if voxtype_exists:
-            settings = _read_settings()
-            model_name = settings.get("model", "base.en")
-            model_dir = os.path.join(
-                decky.DECKY_USER_HOME, ".local", "share", "voxtype", "models"
+            if state not in ("idle", "recording"):
+                return False
+            start = state == "idle"
+            if action != "toggle" and (action == "start") != start:
+                return False
+            # Same signals as Voxtype's record CLI. Target only our
+            # own child and avoid spawning a process on every button press.
+            try:
+                proc.send_signal(signal.SIGUSR1 if start else signal.SIGUSR2)
+            except ProcessLookupError:
+                return False
+            if start:
+                self._clear_transcript()
+            self._last_error = ""
+            self._pending = changed = asyncio.Event()
+        try:
+            await asyncio.wait_for(changed.wait(), 5)
+            return self.daemon_proc is proc
+        except asyncio.TimeoutError:
+            return await self._error(
+                "No response from Voxtype. Check the microphone and daemon log."
             )
-            expected = f"ggml-{model_name}.bin"
-            model_downloaded = os.path.isfile(os.path.join(model_dir, expected))
-
-        return {
-            "voxtype": voxtype_exists,
-            "model_downloaded": model_downloaded,
-        }
+        finally:
+            if self._pending is changed:
+                self._pending = None
 
     async def download_model(self, model_name: str) -> bool:
-        bin_path = _voxtype_bin()
-        if not os.path.isfile(bin_path):
-            await decky.emit("voxtype_error", "voxtype binary not found")
-            return False
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                bin_path, "setup", "--download", "--model", model_name,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=_host_env(),
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode == 0:
-                decky.logger.info("Model %s downloaded successfully", model_name)
-                await decky.emit("voxtype_model_downloaded", model_name)
-                return True
-            else:
-                err = stderr.decode().strip() if stderr else "unknown error"
-                decky.logger.error("Model download failed: %s", err)
-                await decky.emit("voxtype_error", f"Model download failed: {err}")
+        if not isinstance(model_name, str) or model_name not in config.MODELS:
+            return await self._error("Unknown Whisper model.")
+        async with self._lock:
+            if self._closing or self._download or self.daemon_proc:
                 return False
-        except Exception as e:
-            decky.logger.error("Model download error: %s", e)
-            await decky.emit("voxtype_error", str(e))
-            return False
-
-    async def _monitor_status(self) -> None:
-        """Read JSON status lines from voxtype status --follow.
-
-        Emits `voxtype_transcription_complete` when state transitions from
-        `transcribing` to `idle` — voxtype provides no way to read the
-        transcribed text itself, but we can detect that one finished.
-        """
+            self._last_error = ""
+            self._progress = 0
+            self._download = asyncio.create_task(self._fetch_model(model_name))
         try:
-            while self.status_proc and self.status_proc.returncode is None:
-                line = await self.status_proc.stdout.readline()
-                if not line:
-                    break
-                try:
-                    data = json.loads(line.decode().strip())
-                    state = data.get("class", "")
-                    # Ignore "stopped" from voxtype status --follow. It fires
-                    # during the brief window between daemon spawn and daemon
-                    # readiness, which would otherwise flip the UI toggle off
-                    # right after the user turned it on. Real stop transitions
-                    # go through stop_daemon / the daemon-exit handler below.
-                    if state == "stopped":
-                        continue
-                    if state and state != self.current_status:
-                        prev = self.current_status
-                        self.current_status = state
-                        await decky.emit("voxtype_status", state)
-                        if prev == "transcribing" and state == "idle":
-                            text = ""
-                            try:
-                                with open(TRANSCRIPTION_FILE, "r") as f:
-                                    text = f.read().strip()
-                            except (FileNotFoundError, OSError) as e:
-                                decky.logger.warning(
-                                    "Could not read transcription file: %s", e
-                                )
-                            await decky.emit("voxtype_transcription_complete", text)
-                except json.JSONDecodeError:
-                    # Non-JSON lines from voxtype stdout are not transcriptions
-                    # (voxtype types directly to cursor or copies to clipboard)
-                    continue
+            await self._download
         except asyncio.CancelledError:
-            return
-        except Exception as e:
-            decky.logger.error("Status monitor error: %s", e)
+            return False
+        except (OSError, ValueError, RuntimeError) as exc:
+            return await self._error(f"Model download failed: {exc}")
+        finally:
+            self._download = None
+            self._progress = None
+            await emit("voxtype_download_progress", None)
+        await emit("voxtype_model_downloaded", model_name)
+        return True
 
-        # Daemon-exit handling is done by _watch_daemon_exit, not here.
+    async def cancel_download(self) -> bool:
+        async with self._lock:
+            task = self._download
+            if task is None or task.done():
+                return False
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            return True
+
+    async def _fetch_model(self, model_name: str) -> None:
+        config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        size, _ = config.MODELS[model_name]
+        name = f"ggml-{model_name}.bin"
+        # Reclaim abandoned bytes before checking space. Install atomically
+        # only after the new model has passed verification.
+        with config.model_staging() as path:
+            if path is None:
+                raise RuntimeError("A model download is already running.")
+            if shutil.disk_usage(config.MODEL_DIR).free < size:
+                raise OSError("Not enough free space for this model.")
+            proc = await spawn(
+                "curl",
+                "--disable",
+                "--fail",
+                "--location",
+                "--proto",
+                "=https",
+                "--silent",
+                "--show-error",
+                "--connect-timeout",
+                "20",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "60",
+                "--retry",
+                "2",
+                "--max-filesize",
+                str(size),
+                "--max-time",
+                "1800",
+                "--output",
+                str(path),
+                f"{config.MODEL_URL}/{name}",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=host_env(),
+            )
+            transfer = asyncio.create_task(proc.communicate())
+            try:
+                while not transfer.done():
+                    await asyncio.wait({transfer}, timeout=0.5)
+                    if path.is_file():
+                        percent = min(99, path.stat().st_size * 100 // size)
+                        if self._progress != percent:
+                            self._progress = percent
+                            await emit("voxtype_download_progress", percent)
+            finally:
+                if proc.returncode is None:
+                    await terminate(proc)
+                _, stderr = await transfer
+            if proc.returncode:
+                raise RuntimeError(
+                    stderr.decode(errors="replace").strip()[-300:]
+                    or f"curl exited with {proc.returncode}"
+                )
+            self._progress = 100
+            await emit("voxtype_download_progress", 100)
+            await asyncio.to_thread(config.verify_model, path, model_name)
+            path.replace(config.MODEL_DIR / name)
 
     async def _main(self) -> None:
-        decky.logger.info("Voxtype plugin loading")
-
-        # Ensure binaries are executable
-        for p in (VOXTYPE_BIN_CPU, VOXTYPE_BIN_VULKAN):
-            if os.path.isfile(p):
-                os.chmod(p, 0o755)
-
-        # Generate voxtype config from current settings on every load.
-        # This avoids shipping a defaults/config.toml with a hardcoded UID
-        # in file_path — the generated config uses the runtime UID.
-        settings = _read_settings()
-        _write_voxtype_config(settings)
-
-        if settings.get("auto_start", False):
+        if config.MODEL_DIR.is_dir():
+            try:
+                with config.model_staging():
+                    pass  # Reclaim a partial transfer left by an interrupted session.
+            except OSError as exc:
+                decky.logger.warning("Cannot clean up the previous model download: %s", exc)
+        binary = config.VOXTYPE_BIN
+        if binary.is_file() and not os.access(binary, os.X_OK):
+            try:
+                binary.chmod(0o755)
+            except OSError as exc:
+                decky.logger.warning("Cannot make %s executable: %s", binary, exc)
+        if self.settings["auto_start"] and config.find_model(self.settings["model"]):
             await self.start_daemon()
 
     async def _unload(self) -> None:
-        decky.logger.info("Voxtype plugin unloading")
+        self._closing = True
+        self._clear_transcript()
+        await self.cancel_download()
         await self.stop_daemon()
 
     async def _uninstall(self) -> None:
-        decky.logger.info("Voxtype plugin uninstalling")
-        await self.stop_daemon()
-
-    async def _migration(self) -> None:
-        decky.logger.info("Voxtype migration check")
+        await self._unload()

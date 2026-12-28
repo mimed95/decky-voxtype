@@ -1,0 +1,57 @@
+# Rendered into a private runtime directory by voxtype_config.write_config.
+state_file = "auto"
+
+[hotkey]
+key = "SCROLLLOCK"
+enabled = false
+
+[audio]
+device = "default"
+sample_rate = 16000
+max_duration_secs = 60
+keep_failed_recordings = false
+
+[vad]
+enabled = true
+backend = "energy"
+
+[whisper]
+mode = "local"
+runtime = "native"
+# Select the first visible device. CPU mode sets an empty device list.
+gpu_device = 0
+model = "$model"
+language = "$language"
+on_demand_loading = true
+
+[output]
+mode = "file"
+file_path = "$transcript"
+file_mode = "overwrite"
+fallback_to_clipboard = false
+keep_undelivered_text = false
+
+[output.notification]
+on_recording_start = false
+on_recording_stop = false
+on_transcription = false
+on_no_speech = false
+
+# Decky provides the UI and handles clipboard delivery.
+[history]
+enabled = false
+
+[meeting]
+enabled = false
+
+[api]
+enabled = false
+
+[tray]
+enabled = false
+
+[osd]
+enabled = false
+
+[omarchy]
+link_settings_plugin = false

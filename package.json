@@ -1,12 +1,15 @@
 {
   "name": "decky-voxtype",
-  "version": "0.2.0",
-  "description": "Push-to-talk voice-to-text for Steam Deck Game Mode",
+  "version": "0.3.0",
+  "description": "Press once to record and again to transcribe locally on Steam Deck.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
     "watch": "rollup -c -w",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm run typecheck && pnpm run build && node --test tests/*.test.mjs && python3 -m unittest discover -s tests -v",
+    "test:linux": "python3 tests/smoke_linux.py dist-pkg/decky-voxtype-v$npm_package_version.zip",
+    "package": "pnpm run build && scripts/pack.sh dist-pkg"
   },
   "repository": {
     "type": "git",
@@ -31,30 +34,22 @@
   "remote_binary": [
     {
       "name": "voxtype",
-      "url": "https://github.com/peteonrails/voxtype/releases/download/v0.6.5/voxtype-0.6.5-linux-x86_64-avx2",
-      "sha256hash": "dbc41315b92b2cec838a80b0afd1bbee6b920acb17be051c48383d93678ff824"
-    },
-    {
-      "name": "voxtype-vulkan",
-      "url": "https://github.com/peteonrails/voxtype/releases/download/v0.6.5/voxtype-0.6.5-linux-x86_64-vulkan",
-      "sha256hash": "bedc2905e2924758fdea1acf458a9e8e1936878c6e3fc26a540f4464fec8a1a6"
+      "url": "https://github.com/peteonrails/voxtype/releases/download/v1.4.4/voxtype-1.4.4-linux-x86_64-avx2",
+      "sha256hash": "e30468ce1772eaec9c79499c2fa61ff8d21480442710d0fdf777d16b462194e4"
     }
   ],
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
-    "@decky/ui": "^4.11.0",
-    "@rollup/rollup-linux-x64-musl": "^4.53.3",
+    "@decky/ui": "^5.0.4",
     "@types/react": "19.1.1",
     "@types/react-dom": "19.1.1",
     "@types/react-router": "5.1.20",
-    "@types/webpack": "^5.28.5",
-    "rollup": "^4.53.3",
-    "typescript": "^5.6.2"
+    "rollup": "^4.71.1",
+    "typescript": "^5.9.3"
   },
   "dependencies": {
-    "@decky/api": "^1.1.3",
-    "react-icons": "^5.3.0",
-    "tslib": "^2.7.0"
+    "@decky/api": "^1.2.0",
+    "tslib": "^2.9.1"
   },
   "pnpm": {
     "peerDependencyRules": {
@@ -62,6 +57,11 @@
         "react",
         "react-dom"
       ]
+    },
+    "overrides": {
+      "@decky/rollup>@rollup/plugin-commonjs": "^29.0.0",
+      "@decky/rollup>rollup-plugin-delete": "^3.0.2"
     }
-  }
+  },
+  "packageManager": "pnpm@9.15.9"
 }

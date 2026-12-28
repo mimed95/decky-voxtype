@@ -1,0 +1,28 @@
+voxasr
+Copyright (c) 2026 Narrowband Games LLC
+
+This product includes code translated from the following third-party open-source projects (see PROVENANCE.md for per-module details):
+
+- NVIDIA NeMo (https://github.com/NVIDIA/NeMo)
+  Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Licensed under the Apache License, Version 2.0 (see third_party/LICENSE-APACHE).
+
+- SpeechBrain (https://github.com/speechbrain/speechbrain)
+  Copyright (c) 2021-2025 SpeechBrain contributors.
+  Licensed under the Apache License, Version 2.0 (see third_party/LICENSE-APACHE).
+
+- GigaAM (https://github.com/salute-developers/GigaAM)
+  Copyright (c) 2026 Giga.
+  Licensed under the MIT License.
+
+- SenseVoice / FunASR (https://github.com/FunAudioLLM/SenseVoice, https://github.com/modelscope/FunASR)
+  Copyright (c) 2025 FunASR.
+  Licensed under the MIT License.
+
+- torchaudio Kaldi compliance frontend (https://github.com/pytorch/audio)
+  Copyright (c) 2017 Facebook Inc.
+  Licensed under the BSD-2-Clause License.
+
+- ggml / whisper.cpp (https://github.com/ggml-org/whisper.cpp)
+  Copyright (c) 2023-2024 The ggml authors.
+  Licensed under the MIT License.
